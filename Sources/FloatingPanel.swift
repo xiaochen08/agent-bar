@@ -408,7 +408,7 @@ struct FloatingBadgeView: View {
     let onClearInput: () -> Void
     let onPaste: (Bool) -> Void
     let onPasteHistoryItem: (String, Bool) -> Void
-    let onDoubaoVoice: () -> Void
+    let onDoubaoVoice: (Bool) -> Void
     let onTogglePicker: () -> Void
     let onRequestAccessibility: () -> Void
 
@@ -754,6 +754,11 @@ struct FloatingBadgeView: View {
                 }
                 Divider()
             }
+            if case .doubaoVoice = slot {
+                Button("立即拉起豆包语音") { onDoubaoVoice(false) }
+                Button("重启豆包输入法服务并拉起语音（修复卡死/无设置界面）") { onDoubaoVoice(true) }
+                Divider()
+            }
             Menu("替换此常驻项为…") {
                 Section("基础操作") {
                     ForEach(RestingSlot.builtInActionSlots) { candidate in
@@ -799,7 +804,7 @@ struct FloatingBadgeView: View {
             )
         case .doubaoVoice:
             // Voice stays immediate single-click (excluded from double-click delay)
-            onDoubaoVoice()
+            onDoubaoVoice(false)
         case .cutAll:
             onCutAll()
         case .clearInput:
@@ -831,7 +836,7 @@ struct FloatingBadgeView: View {
                 : "单击粘贴 · 双击发送 · \(histHint)：\(store.clipboardPreview)"
             return HoverHint(badge: "粘贴", description: desc)
         case .doubaoVoice:
-            return HoverHint(badge: "豆包语音", description: "单击立即触发双击右 ⌥ 拉起语音输入（右键可替换）")
+            return HoverHint(badge: "豆包语音", description: "单击自动拉起豆包服务 → 聚焦对话框 → 启动语音（右键可强制重启服务）")
         case .cutAll:
             return HoverHint(badge: "剪切", description: "单击剪切当前输入框全部内容（右键可替换）")
         case .clearInput:

@@ -669,11 +669,18 @@ enum KeyInjector {
         }
     }
 
-    /// Force-focuses the chat input box (if not focused yet), then synthesizes hardware double-tap Right Option
-    /// to launch Doubao Voice Input so spoken text is guaranteed to enter the dialog box.
+    private static let doubaoImeBundleId = "com.bytedance.inputmethod.doubaoime"
+    private static let doubaoImeSourceId = "com.bytedance.inputmethod.doubaoime.pinyin"
+
+    /// Strictly ordered 3-stage Doubao Voice launch pipeline:
+    /// 1) Ensure macOS DoubaoIme service is running, responsive, and selected as active input source.
+    /// 2) Activate target AI window & force-focus the chat input box (binding IMK to the focused editor).
+    /// 3) Synthesize hardware double-tap Right Option to start Doubao Voice dictation.
     static func triggerDoubaoVoice(
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
+        forceRestartService: Bool = false,
+        onProgress: ((String) -> Void)? = nil,
         completion: @escaping (Bool, String) -> Void
     ) {
         guard isAccessibilityTrusted() else {
@@ -681,24 +688,221 @@ enum KeyInjector {
             return
         }
 
-        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
-            let singleRightOptionTap = {
-                postRightOptionFlag(pressed: true)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-                    postRightOptionFlag(pressed: false)
-                }
+        // Stage 1: Ensure DoubaoIme service is alive, responsive, and selected
+        ensureDoubaoServiceReady(forceRestart: forceRestartService, onProgress: onProgress) { serviceOK, didStartOrRestart in
+            guard serviceOK else {
+                completion(false, "未找到豆包输入法服务 (/Library/Input Methods/DoubaoIme.app)")
+                return
             }
 
-            singleRightOptionTap()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
-                singleRightOptionTap()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                    if outcome == .refocused {
-                        completion(true, "已聚焦对话框 · 豆包语音已启动")
-                    } else {
-                        completion(true, "已触发豆包语音 (双击右 ⌥)")
+            // Stage 2: Force-focus the active app's chat input box
+            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
+                // Re-assert DoubaoIme input source once the text input has focus so IMK attaches cleanly
+                _ = selectDoubaoInputSourceIfNeeded()
+
+                let bindDelay: TimeInterval = didStartOrRestart ? 0.14 : 0.06
+                DispatchQueue.main.asyncAfter(deadline: .now() + bindDelay) {
+                    // Stage 3: Trigger hardware double-tap Right Option
+                    let singleRightOptionTap = {
+                        postRightOptionFlag(pressed: true)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                            postRightOptionFlag(pressed: false)
+                        }
+                    }
+
+                    singleRightOptionTap()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
+                        singleRightOptionTap()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                            if didStartOrRestart {
+                                completion(true, "已拉起豆包服务并聚焦 · 豆包语音已启动")
+                            } else if outcome == .refocused {
+                                completion(true, "已聚焦对话框 · 豆包语音已启动")
+                            } else {
+                                completion(true, "已触发豆包语音 (双击右 ⌥)")
+                            }
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - DoubaoIme Service Health, Launch & TIS Input Source Management
+
+    private static func findDoubaoImeAppURL() -> URL? {
+        let candidates = [
+            URL(fileURLWithPath: "/Library/Input Methods/DoubaoIme.app"),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods/DoubaoIme.app")
+        ]
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: doubaoImeBundleId)
+    }
+
+    private static func runningDoubaoImeApp() -> NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: doubaoImeBundleId)
+            .first(where: { !$0.isTerminated })
+    }
+
+    /// Lightweight Mach/AX ping (180ms timeout) to detect if DoubaoIme's RunLoop is hung/unresponsive.
+    private static func isDoubaoImeResponsive(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated, app.isFinishedLaunching else { return false }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.18)
+        var roleRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(axApp, kAXRoleAttribute as CFString, &roleRef)
+        // .success or .attributeUnsupported means the process replied over IPC (not hung)
+        return err == .success || err == .attributeUnsupported
+    }
+
+    private static func ensureDoubaoServiceReady(
+        forceRestart: Bool,
+        onProgress: ((String) -> Void)?,
+        completion: @escaping (Bool, Bool) -> Void
+    ) {
+        let existing = runningDoubaoImeApp()
+        let needsLaunch: Bool
+
+        if forceRestart {
+            needsLaunch = true
+        } else if let app = existing {
+            needsLaunch = !isDoubaoImeResponsive(app)
+        } else {
+            needsLaunch = true
+        }
+
+        if !needsLaunch {
+            let switchedSource = selectDoubaoInputSourceIfNeeded()
+            let wait: TimeInterval = switchedSource ? 0.12 : 0.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                completion(true, false)
+            }
+            return
+        }
+
+        guard let appURL = findDoubaoImeAppURL() else {
+            // Even if DoubaoIme.app isn't installed in standard paths, allow fallback if source exists
+            if selectDoubaoInputSourceIfNeeded() || isDoubaoInputSourceActive() {
+                completion(true, false)
+            } else {
+                completion(false, false)
+            }
+            return
+        }
+
+        onProgress?(forceRestart ? "正在重启豆包输入法服务…" : "正在拉起豆包输入法服务…")
+
+        let launchFresh = {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            config.addsToRecentItems = false
+            config.hides = true
+
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in
+                DispatchQueue.main.async {
+                    waitForDoubaoImeReady(deadline: CACurrentMediaTime() + 2.5) { ready in
+                        guard ready else {
+                            completion(false, false)
+                            return
+                        }
+                        // Cycle ASCII -> DoubaoIme so macOS TextInputMenuAgent & IMKServer perform a fresh bind
+                        rebindDoubaoInputSource {
+                            completion(true, true)
+                        }
+                    }
+                }
+            }
+        }
+
+        if let stale = existing {
+            stale.terminate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                if !stale.isTerminated {
+                    stale.forceTerminate()
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    launchFresh()
+                }
+            }
+        } else {
+            launchFresh()
+        }
+    }
+
+    private static func waitForDoubaoImeReady(deadline: TimeInterval, completion: @escaping (Bool) -> Void) {
+        if let app = runningDoubaoImeApp(), app.isFinishedLaunching {
+            // Give IMKServer & hotkey listener a short warm-up beat after launch
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                completion(true)
+            }
+            return
+        }
+        if CACurrentMediaTime() >= deadline {
+            completion(runningDoubaoImeApp() != nil)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            waitForDoubaoImeReady(deadline: deadline, completion: completion)
+        }
+    }
+
+    private static func isDoubaoInputSourceActive() -> Bool {
+        guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let ptr = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID) else {
+            return false
+        }
+        let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+        return id.lowercased().contains("doubao")
+    }
+
+    private static func findDoubaoTISInputSource() -> TISInputSource? {
+        let filter = [kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String] as CFDictionary
+        guard let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource] else {
+            return nil
+        }
+        // Prefer exact pinyin mode first
+        for src in list {
+            if let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) {
+                let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+                if id == doubaoImeSourceId {
+                    return src
+                }
+            }
+        }
+        for src in list {
+            if let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) {
+                let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+                if id.lowercased().contains("doubao") {
+                    return src
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Selects DoubaoIme as the active keyboard input source if it isn't already selected.
+    /// Returns true if a switch was performed.
+    @discardableResult
+    private static func selectDoubaoInputSourceIfNeeded() -> Bool {
+        if isDoubaoInputSourceActive() { return false }
+        guard let target = findDoubaoTISInputSource() else { return false }
+        TISSelectInputSource(target)
+        return true
+    }
+
+    /// Cycles ASCII -> DoubaoIme to force macOS IMK / TextInputMenuAgent to refresh DoubaoIme's menu & connection.
+    private static func rebindDoubaoInputSource(completion: @escaping () -> Void) {
+        if let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
+            TISSelectInputSource(ascii)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            if let doubao = findDoubaoTISInputSource() {
+                TISSelectInputSource(doubao)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                completion()
             }
         }
     }

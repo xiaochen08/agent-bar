@@ -85,8 +85,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onPasteHistoryItem: { [weak self] text, autoSend in
                 self?.handlePasteHistoryItem(text, autoSend: autoSend)
             },
-            onDoubaoVoice: { [weak self] in
-                self?.handleDoubaoVoice()
+            onDoubaoVoice: { [weak self] forceRestart in
+                self?.handleDoubaoVoice(forceRestart: forceRestart)
             },
             onTogglePicker: { [weak self] in
                 self?.toggleCommandPicker()
@@ -446,11 +446,15 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func handleDoubaoVoice() {
+    private func handleDoubaoVoice(forceRestart: Bool = false) {
         closePicker()
         KeyInjector.triggerDoubaoVoice(
             targetApp: tracker.lastExternalApp,
-            autoFocus: store.autoFocusChatInput
+            autoFocus: store.autoFocusChatInput,
+            forceRestartService: forceRestart,
+            onProgress: { [weak self] status in
+                self?.store.showToast(status, duration: 4.0)
+            }
         ) { [weak self] ok, msg in
             self?.store.showToast(msg, isWarning: !ok)
         }

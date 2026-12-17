@@ -84,7 +84,8 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onTogglePicker: { [weak self] in
                 self?.toggleCommandPicker()
             },
-            onRequestAccessibility: {
+            onRequestAccessibility: { [weak self] in
+                self?.store.showToast("正在打开系统设置 → 辅助功能…", duration: 2.5)
                 KeyInjector.requestAccessibilityPermission()
             }
         )
@@ -733,6 +734,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuRequestPermission() {
+        store.showToast("正在打开系统设置 → 辅助功能…", duration: 2.5)
         KeyInjector.requestAccessibilityPermission()
     }
 

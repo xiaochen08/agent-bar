@@ -561,7 +561,12 @@ struct FloatingBadgeView: View {
 
     private var geminiBadgeButton: some View {
         Button {
-            uiState.toggleLock()
+            if !store.hasAccessibilityPermission {
+                store.showToast("正在打开系统设置 → 辅助功能…", duration: 2.5)
+                onRequestAccessibility()
+            } else {
+                uiState.toggleLock()
+            }
         } label: {
             GeminiBadgeOrbView(
                 isExpanded: uiState.isExpanded,
@@ -576,12 +581,14 @@ struct FloatingBadgeView: View {
             updateHoverHint(
                 hovering: hovering,
                 key: "__orb",
-                hint: HoverHint(
-                    badge: uiState.isLockedOpen ? "已锁定展开" : "快捷角标",
-                    description: uiState.isLockedOpen
-                        ? "单击收回 · 按住空白边缘可自由拖动"
-                        : "悬停自动展开 · 单击锁定常驻 · 边缘可拖动"
-                )
+                hint: !store.hasAccessibilityPermission
+                    ? HoverHint(badge: "点击授权", description: "打开系统设置 → 隐私与安全性 → 辅助功能")
+                    : HoverHint(
+                        badge: uiState.isLockedOpen ? "已锁定展开" : "快捷角标",
+                        description: uiState.isLockedOpen
+                            ? "单击收回 · 按住空白边缘可自由拖动"
+                            : "悬停自动展开 · 单击锁定常驻 · 边缘可拖动"
+                    )
             )
         }
         .padding(.leading, expandsLeft ? 4 : 0)

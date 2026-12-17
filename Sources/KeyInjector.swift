@@ -14,8 +14,37 @@ enum KeyInjector {
         let options = [key: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
 
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+        // macOS 13+ / Sequoia / Tahoe modern Privacy & Security extension URI (with legacy fallback)
+        let primaryURI = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+        let legacyURI = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+
+        if let url = URL(string: primaryURI) {
+            NSWorkspace.shared.open(url, configuration: config) { app, error in
+                if error != nil, let fallbackURL = URL(string: legacyURI) {
+                    DispatchQueue.main.async {
+                        NSWorkspace.shared.open(fallbackURL, configuration: config)
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        app?.activate(options: [.activateAllWindows])
+                    }
+                }
+            }
+        }
+
+        // Also explicitly bring System Settings to front after a brief beat (needed for LSUIElement accessory apps)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            if let settingsApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").first {
+                settingsApp.activate(options: [.activateAllWindows])
+            } else {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = [primaryURI]
+                try? proc.run()
+            }
         }
     }
 

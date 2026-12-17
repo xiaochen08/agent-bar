@@ -715,17 +715,96 @@ enum KeyInjector {
                         singleRightOptionTap()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
                             if didStartOrRestart {
-                                completion(true, "已拉起豆包服务并聚焦 · 豆包语音已启动")
+                                completion(true, "已拉起豆包服务并聚焦 · 正在语音输入")
                             } else if outcome == .refocused {
-                                completion(true, "已聚焦对话框 · 豆包语音已启动")
+                                completion(true, "已聚焦对话框 · 正在语音输入")
                             } else {
-                                completion(true, "已触发豆包语音 (双击右 ⌥)")
+                                completion(true, "豆包语音已启动 · 再次点击即可发送")
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Finishes Doubao Voice dictation (only sends stop hotkey if Doubao's voice overlay is still visible)
+    /// and then focuses the chat box & presses Return to send the spoken message.
+    static func finishDoubaoVoiceAndSend(
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        guard isAccessibilityTrusted() else {
+            completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
+            return
+        }
+
+        let overlayActive = isDoubaoVoiceOverlayVisible()
+
+        let focusAndPressReturn = {
+            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
+                completion(true, "语音已发送")
+            }
+        }
+
+        if overlayActive {
+            // Stop Doubao's active voice recording so the final spoken words commit into the input box
+            let singleRightOptionTap = {
+                postRightOptionFlag(pressed: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                    postRightOptionFlag(pressed: false)
+                }
+            }
+            singleRightOptionTap()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
+                singleRightOptionTap()
+                // Wait briefly for Doubao to finish committing the last phrase before sending Return
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
+                    focusAndPressReturn()
+                }
+            }
+        } else {
+            focusAndPressReturn()
+        }
+    }
+
+    /// Cancels active Doubao voice recording without sending the message.
+    static func cancelDoubaoVoiceOnly() {
+        guard isAccessibilityTrusted(), isDoubaoVoiceOverlayVisible() else { return }
+        let singleRightOptionTap = {
+            postRightOptionFlag(pressed: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                postRightOptionFlag(pressed: false)
+            }
+        }
+        singleRightOptionTap()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
+            singleRightOptionTap()
+        }
+    }
+
+    /// Detects whether DoubaoIme currently has a visible floating voice dictation bar on screen.
+    private static func isDoubaoVoiceOverlayVisible() -> Bool {
+        let pids = Set(
+            NSRunningApplication.runningApplications(withBundleIdentifier: doubaoImeBundleId)
+                .filter { !$0.isTerminated }
+                .map { $0.processIdentifier }
+        )
+        guard !pids.isEmpty else { return false }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for w in list {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { continue }
+            if let bounds = w[kCGWindowBounds as String] as? [String: CGFloat],
+               let width = bounds["Width"], let height = bounds["Height"],
+               width >= 40, height >= 20 {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - DoubaoIme Service Health, Launch & TIS Input Source Management

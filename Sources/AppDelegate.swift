@@ -85,8 +85,14 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onPasteHistoryItem: { [weak self] text, autoSend in
                 self?.handlePasteHistoryItem(text, autoSend: autoSend)
             },
-            onDoubaoVoice: { [weak self] forceRestart in
-                self?.handleDoubaoVoice(forceRestart: forceRestart)
+            onDoubaoVoiceStart: { [weak self] forceRestart in
+                self?.handleDoubaoVoiceStart(forceRestart: forceRestart)
+            },
+            onDoubaoVoiceFinishAndSend: { [weak self] in
+                self?.handleDoubaoVoiceFinishAndSend()
+            },
+            onDoubaoVoiceCancelOnly: { [weak self] in
+                self?.handleDoubaoVoiceCancelOnly()
             },
             onTogglePicker: { [weak self] in
                 self?.toggleCommandPicker()
@@ -446,8 +452,15 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func handleDoubaoVoice(forceRestart: Bool = false) {
+    private func handleDoubaoVoiceStart(forceRestart: Bool = false) {
         closePicker()
+        guard KeyInjector.isAccessibilityTrusted() else {
+            store.showToast("未获得辅助功能权限，请点左侧橙色 ! 授权", isWarning: true)
+            return
+        }
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.72)) {
+            store.isVoiceRecording = true
+        }
         KeyInjector.triggerDoubaoVoice(
             targetApp: tracker.lastExternalApp,
             autoFocus: store.autoFocusChatInput,
@@ -456,8 +469,36 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.store.showToast(status, duration: 4.0)
             }
         ) { [weak self] ok, msg in
+            guard let self else { return }
+            if !ok {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
+                    self.store.isVoiceRecording = false
+                }
+            }
+            self.store.showToast(msg, isWarning: !ok)
+        }
+    }
+
+    private func handleDoubaoVoiceFinishAndSend() {
+        closePicker()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
+            store.isVoiceRecording = false
+        }
+        KeyInjector.finishDoubaoVoiceAndSend(
+            targetApp: tracker.lastExternalApp,
+            autoFocus: store.autoFocusChatInput
+        ) { [weak self] ok, msg in
             self?.store.showToast(msg, isWarning: !ok)
         }
+    }
+
+    private func handleDoubaoVoiceCancelOnly() {
+        closePicker()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
+            store.isVoiceRecording = false
+        }
+        KeyInjector.cancelDoubaoVoiceOnly()
+        store.showToast("已退出语音态")
     }
 
     // MARK: - Searchable Command Picker

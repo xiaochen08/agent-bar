@@ -342,6 +342,114 @@ final class BadgeUIState: ObservableObject {
     }
 }
 
+// MARK: - Animated Gradient Voice Waveform -> Hover Blue Send Pill
+
+private struct VoiceActionPillView: View {
+    let isRecording: Bool
+    let isHovered: Bool
+    let showBlueSendOnHover: Bool
+
+    private var showingSendMode: Bool {
+        isRecording && isHovered && showBlueSendOnHover
+    }
+
+    var body: some View {
+        ZStack {
+            if !isRecording {
+                // Idle minimalist mic button
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 13.0, weight: .medium))
+                    .foregroundStyle(isHovered ? Color.accentColor : Color.primary.opacity(0.78))
+                    .frame(width: 28, height: 28)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(isHovered ? Color.primary.opacity(0.085) : Color.clear)
+                    )
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            } else if showingSendMode {
+                // Hovering while recording -> Crisp Apple Blue Send Button
+                HStack(spacing: 3.5) {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("发送")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(Color.white)
+                .frame(width: 54, height: 28)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.04, green: 0.52, blue: 1.0),
+                                    Color(red: 0.00, green: 0.42, blue: 0.96)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .shadow(color: Color(red: 0.04, green: 0.50, blue: 1.0).opacity(0.38), radius: 6, x: 0, y: 1.5)
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            } else {
+                // Active recording -> Living Gradient Animated Audio Waveform Pill
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                    let t = context.date.timeIntervalSinceReferenceDate
+                    let phase = sin(t * 1.4) * 0.5 + 0.5
+
+                    HStack(spacing: 2.6) {
+                        ForEach(0..<5, id: \.self) { idx in
+                            let h = animatedBarHeight(index: idx, time: t)
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.95))
+                                .frame(width: 2.4, height: h)
+                        }
+                    }
+                    .frame(width: 48, height: 28)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.24 + phase * 0.14, green: 0.48, blue: 0.99),
+                                        Color(red: 0.58, green: 0.34 + (1 - phase) * 0.12, blue: 0.98),
+                                        Color(red: 0.92 - phase * 0.20, green: 0.32 + phase * 0.28, blue: 0.72 + phase * 0.24)
+                                    ],
+                                    startPoint: UnitPoint(x: 0.0, y: 0.2 + phase * 0.6),
+                                    endPoint: UnitPoint(x: 1.0, y: 0.8 - phase * 0.6)
+                                )
+                            )
+                            .shadow(color: Color(red: 0.52, green: 0.38, blue: 0.98).opacity(0.38), radius: 7, x: 0, y: 1.5)
+                    )
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .scaleEffect(isHovered ? 1.04 : 1.0)
+        .animation(.spring(response: 0.30, dampingFraction: 0.72), value: isRecording)
+        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: showingSendMode)
+        .animation(.spring(response: 0.22, dampingFraction: 0.70), value: isHovered)
+    }
+
+    /// Organic multi-harmonic speech-like audio spectrum motion (simulates live spoken voice cadence).
+    private func animatedBarHeight(index: Int, time t: TimeInterval) -> CGFloat {
+        // Center bars rise higher like a real voice equalizer
+        let weights: [Double] = [0.58, 0.86, 1.0, 0.84, 0.56]
+        let freqs: [Double] = [6.3, 8.7, 7.1, 9.4, 5.8]
+        let offsets: [Double] = [0.0, 1.3, 2.6, 4.1, 5.2]
+
+        // Syllabic speech envelope (gentle bursts + brief natural pauses)
+        let speechEnvelope = 0.52 + 0.48 * (0.5 + 0.5 * sin(t * 2.7 + Double(index) * 0.35) * cos(t * 1.35))
+        let wave = 0.5 + 0.5 * sin(t * freqs[index] + offsets[index])
+        let harmonic = 0.5 + 0.5 * sin(t * (freqs[index] * 1.63) + offsets[index] * 1.7)
+        let energy = (wave * 0.65 + harmonic * 0.35) * speechEnvelope * weights[index]
+
+        let minH: Double = 4.2
+        let maxH: Double = 16.5
+        return CGFloat(minH + (maxH - minH) * energy)
+    }
+}
+
 // MARK: - Single-Click vs Double-Click Disambiguator (Works reliably in NonActivatingPanel)
 
 @MainActor
@@ -408,7 +516,9 @@ struct FloatingBadgeView: View {
     let onClearInput: () -> Void
     let onPaste: (Bool) -> Void
     let onPasteHistoryItem: (String, Bool) -> Void
-    let onDoubaoVoice: (Bool) -> Void
+    let onDoubaoVoiceStart: (Bool) -> Void
+    let onDoubaoVoiceFinishAndSend: () -> Void
+    let onDoubaoVoiceCancelOnly: () -> Void
     let onTogglePicker: () -> Void
     let onRequestAccessibility: () -> Void
 
@@ -416,6 +526,7 @@ struct FloatingBadgeView: View {
     @StateObject private var clicker = ClickDisambiguator()
     @State private var hoveredId: String? = nil
     @State private var hoverHint: HoverHint? = nil
+    @State private var allowVoiceSendHover: Bool = false
 
     private var expandsLeft: Bool {
         store.expandDirection == .left
@@ -591,6 +702,7 @@ struct FloatingBadgeView: View {
                 : .spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06),
             value: uiState.isExpanded
         )
+        .animation(.spring(response: 0.30, dampingFraction: 0.74), value: store.isVoiceRecording)
     }
 
     // MARK: - Gemini Badge Button
@@ -669,10 +781,11 @@ struct FloatingBadgeView: View {
                         .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.76))
                         .frame(width: 28, height: 28)
                 case .doubaoVoice:
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 13.0, weight: .medium))
-                        .foregroundStyle(isHovered ? Color.accentColor : Color.primary.opacity(0.78))
-                        .frame(width: 28, height: 28)
+                    VoiceActionPillView(
+                        isRecording: store.isVoiceRecording,
+                        isHovered: isHovered,
+                        showBlueSendOnHover: allowVoiceSendHover
+                    )
                 case .cutAll:
                     Image(systemName: "scissors")
                         .font(.system(size: 13.5, weight: .medium))
@@ -709,9 +822,9 @@ struct FloatingBadgeView: View {
             }
             .background(
                 Capsule(style: .continuous)
-                    .fill(isHovered ? Color.primary.opacity(0.085) : Color.clear)
+                    .fill(slot == .doubaoVoice ? Color.clear : (isHovered ? Color.primary.opacity(0.085) : Color.clear))
             )
-            .scaleEffect(isHovered ? 1.04 : 1.0)
+            .scaleEffect(slot == .doubaoVoice ? 1.0 : (isHovered ? 1.04 : 1.0))
             .animation(.spring(response: 0.22, dampingFraction: 0.70), value: isHovered)
         }
         .buttonStyle(.plain)
@@ -719,6 +832,10 @@ struct FloatingBadgeView: View {
             hoveredId = hovering ? hoverKey : (hoveredId == hoverKey ? nil : hoveredId)
             if hovering, case .paste = slot {
                 store.refreshClipboardPreview()
+            }
+            if case .doubaoVoice = slot, store.isVoiceRecording, !hovering {
+                // Once cursor leaves after starting voice, hovering back transforms the pill into the Blue Send button
+                allowVoiceSendHover = true
             }
             updateHoverHint(hovering: hovering, key: hoverKey, hint: hintForRestingSlot(slot))
         }
@@ -755,8 +872,19 @@ struct FloatingBadgeView: View {
                 Divider()
             }
             if case .doubaoVoice = slot {
-                Button("立即拉起豆包语音") { onDoubaoVoice(false) }
-                Button("重启豆包输入法服务并拉起语音（修复卡死/无设置界面）") { onDoubaoVoice(true) }
+                if store.isVoiceRecording {
+                    Button("结束语音并立即发送") { onDoubaoVoiceFinishAndSend() }
+                    Button("仅取消录音状态（不发送）") { onDoubaoVoiceCancelOnly() }
+                    Divider()
+                }
+                Button("立即拉起豆包语音") {
+                    allowVoiceSendHover = false
+                    onDoubaoVoiceStart(false)
+                }
+                Button("重启豆包输入法服务并拉起语音（修复卡死/无设置界面）") {
+                    allowVoiceSendHover = false
+                    onDoubaoVoiceStart(true)
+                }
                 Divider()
             }
             Menu("替换此常驻项为…") {
@@ -803,8 +931,19 @@ struct FloatingBadgeView: View {
                 onDouble: { onPaste(true) }
             )
         case .doubaoVoice:
-            // Voice stays immediate single-click (excluded from double-click delay)
-            onDoubaoVoice(false)
+            if store.isVoiceRecording {
+                allowVoiceSendHover = false
+                onDoubaoVoiceFinishAndSend()
+            } else {
+                // Keep waveform visible immediately after click; enable blue Send hover once cursor leaves (or after 0.9s)
+                allowVoiceSendHover = false
+                onDoubaoVoiceStart(false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                    if store.isVoiceRecording {
+                        allowVoiceSendHover = true
+                    }
+                }
+            }
         case .cutAll:
             onCutAll()
         case .clearInput:
@@ -836,7 +975,15 @@ struct FloatingBadgeView: View {
                 : "单击粘贴 · 双击发送 · \(histHint)：\(store.clipboardPreview)"
             return HoverHint(badge: "粘贴", description: desc)
         case .doubaoVoice:
-            return HoverHint(badge: "豆包语音", description: "单击自动拉起豆包服务 → 聚焦对话框 → 启动语音（右键可强制重启服务）")
+            if store.isVoiceRecording {
+                return HoverHint(
+                    badge: allowVoiceSendHover ? "点击发送" : "正在语音输入",
+                    description: allowVoiceSendHover
+                        ? "结束语音并直接回车发送当前输入框内容（右键仅取消）"
+                        : "豆包语音已开启 · 说完再次点击此按钮直接发送"
+                )
+            }
+            return HoverHint(badge: "豆包语音", description: "单击拉起豆包语音并聚焦输入框 · 再次点击直接发送（右键可重启服务）")
         case .cutAll:
             return HoverHint(badge: "剪切", description: "单击剪切当前输入框全部内容（右键可替换）")
         case .clearInput:

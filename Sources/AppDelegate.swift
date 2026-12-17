@@ -81,6 +81,9 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onPaste: { [weak self] in
                 self?.handlePaste()
             },
+            onDoubaoVoice: { [weak self] in
+                self?.handleDoubaoVoice()
+            },
             onTogglePicker: { [weak self] in
                 self?.toggleCommandPicker()
             },
@@ -400,6 +403,13 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handlePaste() {
         closePicker()
         KeyInjector.pasteIntoInputBox { [weak self] ok, msg in
+            self?.store.showToast(msg, isWarning: !ok)
+        }
+    }
+
+    private func handleDoubaoVoice() {
+        closePicker()
+        KeyInjector.triggerDoubaoVoice { [weak self] ok, msg in
             self?.store.showToast(msg, isWarning: !ok)
         }
     }

@@ -227,6 +227,45 @@ enum KeyInjector {
         }
     }
 
+    /// Triggers Doubao Voice Input by synthesizing a realistic hardware double-tap of Right Option (kVK_RightOption = 0x3D).
+    static func triggerDoubaoVoice(completion: @escaping (Bool, String) -> Void) {
+        guard isAccessibilityTrusted() else {
+            requestAccessibilityPermission()
+            completion(false, "请先授予辅助功能权限")
+            return
+        }
+
+        let singleRightOptionTap = {
+            postRightOptionFlag(pressed: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                postRightOptionFlag(pressed: false)
+            }
+        }
+
+        singleRightOptionTap()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
+            singleRightOptionTap()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                completion(true, "已触发豆包语音 (双击右 ⌥)")
+            }
+        }
+    }
+
+    private static func postRightOptionFlag(pressed: Bool) {
+        guard let source = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState) else { return }
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_RightOption), keyDown: pressed) else {
+            return
+        }
+        event.type = .flagsChanged
+        if pressed {
+            // Exact macOS HID flags for Right Option: NX_ALTERNATEMASK (0x00080000) | NX_DEVICERALTKEYMASK (0x00000040)
+            event.flags = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x00000040)
+        } else {
+            event.flags = []
+        }
+        event.post(tap: .cghidEventTap)
+    }
+
     private static func postKeyCombo(keyCode: CGKeyCode, flags: CGEventFlags) {
         guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),

@@ -35,6 +35,7 @@ struct CommandItem: Identifiable, Codable, Equatable {
 enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
     case copyAll
     case paste
+    case doubaoVoice
     case cutAll
     case clearInput
     case modeToggle
@@ -44,6 +45,7 @@ enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
         switch self {
         case .copyAll: return "slot:copyAll"
         case .paste: return "slot:paste"
+        case .doubaoVoice: return "slot:doubaoVoice"
         case .cutAll: return "slot:cutAll"
         case .clearInput: return "slot:clearInput"
         case .modeToggle: return "slot:modeToggle"
@@ -52,13 +54,14 @@ enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
     }
 
     static let builtInActionSlots: [RestingSlot] = [
-        .copyAll, .paste, .cutAll, .clearInput, .modeToggle
+        .copyAll, .paste, .doubaoVoice, .cutAll, .clearInput, .modeToggle
     ]
 
     var builtInTitle: String? {
         switch self {
         case .copyAll: return "复制"
         case .paste: return "粘贴"
+        case .doubaoVoice: return "豆包语音"
         case .cutAll: return "剪切"
         case .clearInput: return "清空"
         case .modeToggle: return "模式切换"
@@ -70,6 +73,7 @@ enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
         switch self {
         case .copyAll: return "doc.on.doc"
         case .paste: return "doc.on.clipboard"
+        case .doubaoVoice: return "mic"
         case .cutAll: return "scissors"
         case .clearInput: return "eraser"
         case .modeToggle: return "paperplane"
@@ -101,7 +105,7 @@ final class CommandStore: ObservableObject {
     @Published var pinnedIds: [String] = [] {
         didSet { saveConfig() }
     }
-    @Published var restingSlots: [RestingSlot] = [.copyAll, .paste] {
+    @Published var restingSlots: [RestingSlot] = [.copyAll, .paste, .doubaoVoice] {
         didSet { saveConfig() }
     }
     @Published var customCommands: [CommandItem] = [] {
@@ -148,7 +152,7 @@ final class CommandStore: ObservableObject {
         "builtin:/learn"
     ]
 
-    static let defaultRestingSlots: [RestingSlot] = [.copyAll, .paste]
+    static let defaultRestingSlots: [RestingSlot] = [.copyAll, .paste, .doubaoVoice]
 
     static let builtInCommands: [CommandItem] = [
         CommandItem(id: "builtin:/plan", command: "/plan", label: "/plan", summary: "先制定分步计划再执行复杂任务", category: .builtin),
@@ -243,7 +247,7 @@ final class CommandStore: ObservableObject {
 
     func resetRestingSlots() {
         restingSlots = Self.defaultRestingSlots
-        showToast("角标常驻已恢复默认（复制 / 粘贴）")
+        showToast("角标常驻已恢复默认（复制 / 粘贴 / 豆包语音）")
     }
 
     // MARK: - Custom Commands

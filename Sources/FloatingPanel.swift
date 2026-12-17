@@ -372,6 +372,7 @@ struct FloatingBadgeView: View {
     let onCutAll: () -> Void
     let onClearInput: () -> Void
     let onPaste: () -> Void
+    let onDoubaoVoice: () -> Void
     let onTogglePicker: () -> Void
     let onRequestAccessibility: () -> Void
 
@@ -629,6 +630,11 @@ struct FloatingBadgeView: View {
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.76))
                         .frame(width: 28, height: 28)
+                case .doubaoVoice:
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 13.0, weight: .medium))
+                        .foregroundStyle(isHovered ? Color.accentColor : Color.primary.opacity(0.78))
+                        .frame(width: 28, height: 28)
                 case .cutAll:
                     Image(systemName: "scissors")
                         .font(.system(size: 13.5, weight: .medium))
@@ -706,7 +712,7 @@ struct FloatingBadgeView: View {
                 store.removeRestingSlot(slot)
             }
             Divider()
-            Button("恢复默认常驻（复制 / 粘贴）") {
+            Button("恢复默认常驻（复制 / 粘贴 / 豆包语音）") {
                 store.resetRestingSlots()
             }
         }
@@ -716,6 +722,7 @@ struct FloatingBadgeView: View {
         switch slot {
         case .copyAll: onCopyAll()
         case .paste: onPaste()
+        case .doubaoVoice: onDoubaoVoice()
         case .cutAll: onCutAll()
         case .clearInput: onClearInput()
         case .modeToggle:
@@ -739,6 +746,8 @@ struct FloatingBadgeView: View {
                 ? "粘贴剪贴板到当前输入框（右键可替换）"
                 : "粘贴：\(store.clipboardPreview)"
             return HoverHint(badge: "粘贴", description: desc)
+        case .doubaoVoice:
+            return HoverHint(badge: "豆包语音", description: "单击自动双击右 ⌥ 拉起豆包语音输入（右键可替换）")
         case .cutAll:
             return HoverHint(badge: "剪切", description: "剪切当前输入框全部内容（右键可替换）")
         case .clearInput:

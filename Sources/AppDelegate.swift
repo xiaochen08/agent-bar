@@ -46,7 +46,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater.startAutomaticChecks()
 
         if !KeyInjector.isAccessibilityTrusted() {
-            store.showToast("点击角标 → 授权辅助功能即可使用", isWarning: true, duration: 4.5)
+            store.showToast("需授权辅助功能：点左侧橙色 ! 即可打开设置", isWarning: true, duration: 4.0)
         }
     }
 

@@ -10,6 +10,17 @@ enum KeyInjector {
     }
 
     static func requestAccessibilityPermission() {
+        // If not trusted, clear any stale ghost TCC entry (from older ad-hoc builds) first
+        // so System Settings won't display a stuck "ON" toggle that does nothing.
+        if !AXIsProcessTrusted() {
+            let bundleId = Bundle.main.bundleIdentifier ?? "com.local.agy-command-bar"
+            let reset = Process()
+            reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            reset.arguments = ["reset", "Accessibility", bundleId]
+            try? reset.run()
+            reset.waitUntilExit()
+        }
+
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
@@ -93,8 +104,7 @@ enum KeyInjector {
         completion: ((Bool, String) -> Void)? = nil
     ) {
         guard isAccessibilityTrusted() else {
-            requestAccessibilityPermission()
-            completion?(false, "请先在系统设置中授予辅助功能权限")
+            completion?(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
 
@@ -134,8 +144,7 @@ enum KeyInjector {
         completion: @escaping (Bool, String) -> Void
     ) {
         guard isAccessibilityTrusted() else {
-            requestAccessibilityPermission()
-            completion(false, "请先授予辅助功能权限")
+            completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
 
@@ -170,8 +179,7 @@ enum KeyInjector {
     /// Cuts all content from the currently focused chat box.
     static func cutInputBoxContent(completion: @escaping (Bool, String) -> Void) {
         guard isAccessibilityTrusted() else {
-            requestAccessibilityPermission()
-            completion(false, "请先授予辅助功能权限")
+            completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
         let pb = NSPasteboard.general
@@ -193,8 +201,7 @@ enum KeyInjector {
     /// Clears all content in the currently focused chat box.
     static func clearInputBoxContent(completion: @escaping (Bool, String) -> Void) {
         guard isAccessibilityTrusted() else {
-            requestAccessibilityPermission()
-            completion(false, "请先授予辅助功能权限")
+            completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
         postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
@@ -207,8 +214,7 @@ enum KeyInjector {
     /// Pastes the current system clipboard into the currently focused chat box.
     static func pasteIntoInputBox(completion: @escaping (Bool, String) -> Void) {
         guard isAccessibilityTrusted() else {
-            requestAccessibilityPermission()
-            completion(false, "请先授予辅助功能权限")
+            completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
 
@@ -230,8 +236,7 @@ enum KeyInjector {
     /// Triggers Doubao Voice Input by synthesizing a realistic hardware double-tap of Right Option (kVK_RightOption = 0x3D).
     static func triggerDoubaoVoice(completion: @escaping (Bool, String) -> Void) {
         guard isAccessibilityTrusted() else {
-            requestAccessibilityPermission()
-            completion(false, "请先授予辅助功能权限")
+            completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
 

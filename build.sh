@@ -63,8 +63,21 @@ echo "==> Copying Info.plist (version: $VERSION)..."
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS_DIR/Info.plist"
 
-echo "==> Ad-hoc code signing..."
-codesign --force --deep --sign - --identifier "com.local.agy-command-bar" "$APP_BUNDLE"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"AGYCommandBarSign"'; then
+    SIGN_IDENTITY="AGYCommandBarSign"
+  else
+    SIGN_IDENTITY="-"
+  fi
+fi
+
+echo "==> Code signing (identity: $SIGN_IDENTITY)..."
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  codesign --force --deep --sign - --identifier "com.local.agy-command-bar" "$APP_BUNDLE"
+else
+  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.local.agy-command-bar" "$APP_BUNDLE"
+fi
 
 if [ "$PACKAGE_RELEASE" -eq 1 ]; then
   echo "==> Packaging GitHub Release ZIP & DMG..."

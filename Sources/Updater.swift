@@ -375,6 +375,10 @@ final class GitHubUpdater: ObservableObject {
         if mv "$NEW_APP" "$TARGET_APP"; then
           rm -rf "$BACKUP"
           /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+          # If ad-hoc signed, clear stale CDHash TCC cache so System Settings won't show a broken 'ON' toggle
+          if /usr/bin/codesign -dv "$TARGET_APP" 2>&1 | grep -q "Signature=adhoc"; then
+            /usr/bin/tccutil reset Accessibility com.local.agy-command-bar 2>/dev/null || true
+          fi
           /usr/bin/open -n "$TARGET_APP"
         else
           if [ -d "$BACKUP" ]; then

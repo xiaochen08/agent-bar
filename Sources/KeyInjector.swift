@@ -12,6 +12,9 @@ enum KeyInjector {
     /// Optional provider returning the floating panel's screen rect (AppKit coords) for fallback heuristics.
     static var floatingCapsuleScreenRect: (() -> CGRect?)?
 
+    /// Optional hook to pause ClipboardHistory recording during internal snapshot/paste/restore operations.
+    static var setInternalClipboardGuard: ((Bool) -> Void)?
+
     private static let terminalKeywords = [
         "terminal", "iterm", "warp", "ghostty", "alacritty", "wezterm", "kitty", "hyper"
     ]
@@ -417,10 +420,11 @@ enum KeyInjector {
         }
     }
 
-    // MARK: - Command & Clipboard Injection
+    // MARK: - Command, Snippet ({{clipboard}}), & History Injection
 
     static func insertCommand(
         _ command: String,
+        displayLabel: String? = nil,
         autoSend: Bool,
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
@@ -432,15 +436,40 @@ enum KeyInjector {
             return
         }
 
+        // Resolve {{clipboard}} placeholder before focusing or mutating the pasteboard
+        let hasClipboardVar = command.range(of: "{{clipboard}}", options: .caseInsensitive) != nil
+        var resolvedText = command
+        var embeddedClipCount: Int? = nil
+
+        if hasClipboardVar {
+            guard let clipText = NSPasteboard.general.string(forType: .string),
+                  !clipText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                completion?(false, "剪贴板为空，请先复制报错或代码再使用此模板")
+                return
+            }
+            resolvedText = replaceClipboardPlaceholder(in: command, with: clipText)
+            embeddedClipCount = clipText.count
+        }
+
         let switchedApp = ensureTargetAppActive?() ?? false
         let initialDelay: TimeInterval = switchedApp ? 0.11 : 0.01
+        let shortName = displayLabel ?? command
 
         DispatchQueue.main.asyncAfter(deadline: .now() + initialDelay) {
             ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
                 let pb = NSPasteboard.general
+                setInternalClipboardGuard?(true)
                 let snapshot = PasteboardSnapshot.capture(from: pb)
 
-                let textToInsert = autoSend ? command : (command.hasSuffix(" ") ? command : command + " ")
+                let textToInsert: String
+                if autoSend {
+                    textToInsert = resolvedText
+                } else if resolvedText.hasPrefix("/") && !resolvedText.contains("\n") {
+                    textToInsert = resolvedText.hasSuffix(" ") ? resolvedText : resolvedText + " "
+                } else {
+                    textToInsert = resolvedText
+                }
+
                 pb.clearContents()
                 pb.setString(textToInsert, forType: .string)
                 let tempChangeCount = pb.changeCount
@@ -448,20 +477,77 @@ enum KeyInjector {
                 postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
 
                 if autoSend {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                         postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
                     }
                 }
 
-                let restoreDelay: TimeInterval = autoSend ? 0.32 : 0.22
+                let restoreDelay: TimeInterval = autoSend ? 0.34 : 0.24
                 DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
                     if pb.changeCount == tempChangeCount {
                         snapshot.restore(to: pb)
                     }
-                    completion?(true, autoSend ? "已发送 \(command)" : "已填入 \(command)")
+                    setInternalClipboardGuard?(false)
+
+                    if let clipLen = embeddedClipCount {
+                        let action = autoSend ? "已发送" : "已填入"
+                        completion?(true, "\(action)「\(shortName)」(已嵌入 \(clipLen) 字)")
+                    } else {
+                        completion?(true, autoSend ? "已发送 \(shortName)" : "已填入 \(shortName)")
+                    }
                 }
             }
         }
+    }
+
+    /// Pastes a specific string (e.g. from Clipboard History) into the focused chat box without overwriting the latest clipboard.
+    static func pasteSpecificText(
+        _ text: String,
+        autoSend: Bool,
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        guard isAccessibilityTrusted() else {
+            completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
+            return
+        }
+
+        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+            let pb = NSPasteboard.general
+            setInternalClipboardGuard?(true)
+            let snapshot = PasteboardSnapshot.capture(from: pb)
+
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            let tempChangeCount = pb.changeCount
+
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+
+            if autoSend {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
+                }
+            }
+
+            let restoreDelay: TimeInterval = autoSend ? 0.34 : 0.24
+            DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
+                if pb.changeCount == tempChangeCount {
+                    snapshot.restore(to: pb)
+                }
+                setInternalClipboardGuard?(false)
+                completion(true, autoSend ? "已发送历史记录 (\(text.count) 字)" : "已填入历史记录 (\(text.count) 字)")
+            }
+        }
+    }
+
+    private static func replaceClipboardPlaceholder(in template: String, with clipboardText: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "\\{\\{\\s*clipboard\\s*\\}\\}", options: [.caseInsensitive]) else {
+            return template.replacingOccurrences(of: "{{clipboard}}", with: clipboardText)
+        }
+        let range = NSRange(template.startIndex..., in: template)
+        let escaped = NSRegularExpression.escapedTemplate(for: clipboardText)
+        return regex.stringByReplacingMatches(in: template, options: [], range: range, withTemplate: escaped)
     }
 
     static func copyInputBoxContent(

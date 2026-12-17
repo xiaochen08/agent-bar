@@ -4,10 +4,31 @@ import SwiftUI
 
 enum CommandCategory: String, Codable, CaseIterable, Identifiable {
     case builtin = "内置"
+    case snippet = "短语"
     case skill = "Skills"
     case custom = "自定义"
 
     var id: String { rawValue }
+}
+
+struct ClipboardHistoryItem: Identifiable, Equatable {
+    let id: UUID
+    let text: String
+    let capturedAt: Date
+
+    var menuTitle: String {
+        let lines = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let singleLine = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = singleLine.count > 40 ? String(singleLine.prefix(40)) + "…" : singleLine
+        if lines.count > 1 {
+            return "\(preview)（\(lines.count)行 · \(text.count)字）"
+        }
+        return "\(preview)（\(text.count)字）"
+    }
 }
 
 enum AgentProfile: String, Codable, CaseIterable, Identifiable {
@@ -194,13 +215,89 @@ final class CommandStore: ObservableObject {
     @Published var toastIsWarning: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
     @Published var clipboardPreview: String = ""
+    @Published var clipboardHistory: [ClipboardHistoryItem] = []
 
+    /// Set true temporarily by KeyInjector while performing internal snapshot/paste/restore
+    /// so injected slash commands don't pollute the user's clipboard history.
+    var isInternalClipboardOperation: Bool = false
+
+    private var lastObservedPasteboardCount: Int = NSPasteboard.general.changeCount
+    private var clipboardMonitorTimer: Timer?
     private var discoveredSkills: [CommandItem] = []
     private var toastClearWorkItem: DispatchWorkItem?
     private var isLoadingConfig = false
 
     static let maxRestingSlots = 4
+    static let maxClipboardHistory = 8
     static let defaultRestingSlots: [RestingSlot] = [.copyAll, .paste, .doubaoVoice]
+
+    // Built-in high-frequency Vibe Coding prompt templates (supports {{clipboard}} variable!)
+    static let builtInSnippets: [CommandItem] = [
+        CommandItem(
+            id: "snippet:debug-error",
+            command: "帮我分析下面这个报错的根本原因，并给出最小改动的修复方案：\n\n{{clipboard}}",
+            label: "排查报错",
+            summary: "自动嵌入剪贴板报错堆栈，分析根因并给出最小修复方案",
+            category: .snippet,
+            sourceTag: "含剪贴板"
+        ),
+        CommandItem(
+            id: "snippet:review-code",
+            command: "帮我审查下面这段代码，指出潜在 Bug、边界情况和可以简化的地方：\n\n{{clipboard}}",
+            label: "审查代码",
+            summary: "自动嵌入剪贴板代码片段，检查 Bug 与边界问题",
+            category: .snippet,
+            sourceTag: "含剪贴板"
+        ),
+        CommandItem(
+            id: "snippet:explain-code",
+            command: "用简洁通俗的中文解释下面这段代码的作用和核心执行流程：\n\n{{clipboard}}",
+            label: "解释代码",
+            summary: "自动嵌入剪贴板代码并快速梳理逻辑",
+            category: .snippet,
+            sourceTag: "含剪贴板"
+        ),
+        CommandItem(
+            id: "snippet:analyze-only",
+            command: "先不要修改代码，只帮我分析原因和可行方案，等我确认后再动手。",
+            label: "只分析不改",
+            summary: "防止 AI 盲改代码，先对齐根因与方案",
+            category: .snippet,
+            sourceTag: "Vibe"
+        ),
+        CommandItem(
+            id: "snippet:go-ahead",
+            command: "可以，按这个方案直接开始实现，改完后顺手构建测试验证一下。",
+            label: "按方案执行",
+            summary: "一键确认方案并要求改完自动验证",
+            category: .snippet,
+            sourceTag: "Vibe"
+        ),
+        CommandItem(
+            id: "snippet:run-verify",
+            command: "帮我运行构建和相关测试，确认刚才的改动没有引入报错或回归问题。",
+            label: "跑测试验证",
+            summary: "让智能体主动构建并跑验证检查",
+            category: .snippet,
+            sourceTag: "Vibe"
+        ),
+        CommandItem(
+            id: "snippet:summarize-diff",
+            command: "用简洁的中文总结刚才修改了哪些文件、核心改动点是什么，以及有没有遗漏。",
+            label: "总结改动",
+            summary: "快速复盘本轮改动与遗漏项",
+            category: .snippet,
+            sourceTag: "Vibe"
+        ),
+        CommandItem(
+            id: "snippet:simplify",
+            command: "帮我精简一下刚才的实现，去掉过度设计和冗余代码，保持逻辑干净易维护。",
+            label: "精简重构",
+            summary: "收敛复杂度，保持代码干净极简",
+            category: .snippet,
+            sourceTag: "Vibe"
+        )
+    ]
 
     // Built-in slash commands across Antigravity, Codex, Claude, Cursor, OpenCode, etc.
     static let builtInCommands: [CommandItem] = [
@@ -288,7 +385,52 @@ final class CommandStore: ObservableObject {
         loadConfig()
         refreshSkills()
         refreshClipboardPreview()
+        captureCurrentClipboardIntoHistory()
+        startClipboardHistoryMonitor()
         hasAccessibilityPermission = KeyInjector.isAccessibilityTrusted()
+    }
+
+    deinit {
+        clipboardMonitorTimer?.invalidate()
+    }
+
+    private func startClipboardHistoryMonitor() {
+        clipboardMonitorTimer?.invalidate()
+        clipboardMonitorTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollClipboardHistory()
+            }
+        }
+    }
+
+    private func pollClipboardHistory() {
+        guard !isInternalClipboardOperation else { return }
+        let currentCount = NSPasteboard.general.changeCount
+        guard currentCount != lastObservedPasteboardCount else { return }
+        lastObservedPasteboardCount = currentCount
+        captureCurrentClipboardIntoHistory()
+        refreshClipboardPreview()
+    }
+
+    func captureCurrentClipboardIntoHistory() {
+        guard !isInternalClipboardOperation else { return }
+        guard let raw = NSPasteboard.general.string(forType: .string) else { return }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, raw.count <= 200_000 else { return }
+
+        if clipboardHistory.first?.text == raw {
+            return
+        }
+        clipboardHistory.removeAll { $0.text == raw }
+        clipboardHistory.insert(ClipboardHistoryItem(id: UUID(), text: raw, capturedAt: Date()), at: 0)
+        if clipboardHistory.count > Self.maxClipboardHistory {
+            clipboardHistory = Array(clipboardHistory.prefix(Self.maxClipboardHistory))
+        }
+    }
+
+    func clearClipboardHistory() {
+        clipboardHistory.removeAll()
+        showToast("已清空剪贴板历史")
     }
 
     // MARK: - Per-App Position Memory
@@ -472,6 +614,9 @@ final class CommandStore: ObservableObject {
         for item in Self.builtInCommands {
             result.append(item)
             seenCommands.insert(item.command.lowercased())
+        }
+        for snippet in Self.builtInSnippets {
+            result.append(snippet)
         }
         for skill in discoveredSkills {
             if !seenCommands.contains(skill.command.lowercased()) {

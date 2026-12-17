@@ -407,6 +407,7 @@ struct FloatingBadgeView: View {
     let onCutAll: () -> Void
     let onClearInput: () -> Void
     let onPaste: (Bool) -> Void
+    let onPasteHistoryItem: (String, Bool) -> Void
     let onDoubaoVoice: () -> Void
     let onTogglePicker: () -> Void
     let onRequestAccessibility: () -> Void
@@ -729,6 +730,30 @@ struct FloatingBadgeView: View {
                 Button("清空当前输入框 (⌘A ⌫)") { onClearInput() }
                 Divider()
             }
+            if case .paste = slot {
+                if store.clipboardHistory.isEmpty {
+                    Text("暂无剪贴板历史")
+                } else {
+                    Section("最近剪贴板（点击填入）") {
+                        ForEach(store.clipboardHistory) { entry in
+                            Button(entry.menuTitle) {
+                                onPasteHistoryItem(entry.text, false)
+                            }
+                        }
+                    }
+                    Menu("最近剪贴板 → 直接发送") {
+                        ForEach(store.clipboardHistory) { entry in
+                            Button(entry.menuTitle) {
+                                onPasteHistoryItem(entry.text, true)
+                            }
+                        }
+                    }
+                    Button("清空剪贴板历史") {
+                        store.clearClipboardHistory()
+                    }
+                }
+                Divider()
+            }
             Menu("替换此常驻项为…") {
                 Section("基础操作") {
                     ForEach(RestingSlot.builtInActionSlots) { candidate in
@@ -737,7 +762,14 @@ struct FloatingBadgeView: View {
                         }
                     }
                 }
-                Section("快捷命令") {
+                Section("Vibe 短语模板") {
+                    ForEach(CommandStore.builtInSnippets) { snippet in
+                        Button(snippet.label) {
+                            store.replaceRestingSlot(at: index, with: .command(snippet.id))
+                        }
+                    }
+                }
+                Section("常用斜杠命令") {
                     ForEach(store.pinnedCommands) { cmd in
                         Button(cmd.label) {
                             store.replaceRestingSlot(at: index, with: .command(cmd.id))
@@ -793,9 +825,10 @@ struct FloatingBadgeView: View {
         case .copyAll:
             return HoverHint(badge: "复制", description: "单击复制当前输入框全部内容（右键可替换按钮）")
         case .paste:
+            let histHint = store.clipboardHistory.isEmpty ? "右键可替换" : "右键选最近 \(store.clipboardHistory.count) 条历史"
             let desc = store.clipboardPreview.isEmpty
-                ? "单击粘贴 · 双击粘贴并直接发送（右键可替换）"
-                : "单击粘贴 · 双击发送：\(store.clipboardPreview)"
+                ? "单击粘贴 · 双击发送 · \(histHint)"
+                : "单击粘贴 · 双击发送 · \(histHint)：\(store.clipboardPreview)"
             return HoverHint(badge: "粘贴", description: desc)
         case .doubaoVoice:
             return HoverHint(badge: "豆包语音", description: "单击立即触发双击右 ⌥ 拉起语音输入（右键可替换）")
@@ -894,7 +927,7 @@ struct FloatingBadgeView: View {
                         updateHoverHint(
                             hovering: hovering,
                             key: item.id,
-                            hint: HoverHint(badge: item.command, description: "\(item.summary)（单击填入 · 双击发送）")
+                            hint: HoverHint(badge: item.label, description: "\(item.summary)（单击填入 · 双击发送）")
                         )
                     }
                     .contextMenu {
@@ -1089,6 +1122,13 @@ struct CommandPickerView: View {
                                 }
                             }
                         }
+                        Section("Vibe 短语模板") {
+                            ForEach(CommandStore.builtInSnippets) { snippet in
+                                Button(snippet.label) {
+                                    store.addRestingSlot(.command(snippet.id))
+                                }
+                            }
+                        }
                         Section("常用命令") {
                             ForEach(store.pinnedCommands) { cmd in
                                 Button(cmd.label) {
@@ -1181,11 +1221,11 @@ struct CommandPickerView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
 
-            // Quick-add custom command drawer
+            // Quick-add custom command / Vibe snippet drawer
             if showAddForm {
                 VStack(spacing: 6) {
                     HStack(spacing: 6) {
-                        TextField("输入命令或常用语，如 /fix 或 帮我审查这段代码", text: $newCommandText)
+                        TextField("输入命令或 Vibe 模板，支持 {{clipboard}} 嵌入剪贴板", text: $newCommandText)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12))
                         TextField("短名（可选）", text: $newLabelText)
@@ -1197,6 +1237,18 @@ struct CommandPickerView: View {
                         TextField("说明（可选）", text: $newSummaryText)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12))
+                        Button("+ {{clipboard}}") {
+                            if newCommandText.isEmpty {
+                                newCommandText = "{{clipboard}}"
+                            } else if newCommandText.hasSuffix("\n") || newCommandText.hasSuffix(" ") {
+                                newCommandText += "{{clipboard}}"
+                            } else {
+                                newCommandText += "\n{{clipboard}}"
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("插入剪贴板变量：执行时自动替换为当前剪贴板内容")
                         Button("添加") {
                             store.addCustomCommand(
                                 command: newCommandText,

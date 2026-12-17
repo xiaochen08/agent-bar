@@ -82,6 +82,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onPaste: { [weak self] autoSend in
                 self?.handlePaste(autoSend: autoSend)
             },
+            onPasteHistoryItem: { [weak self] text, autoSend in
+                self?.handlePasteHistoryItem(text, autoSend: autoSend)
+            },
             onDoubaoVoice: { [weak self] in
                 self?.handleDoubaoVoice()
             },
@@ -349,6 +352,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KeyInjector.setPanelClickThrough = { [weak self] passThrough in
             self?.barPanel.ignoresMouseEvents = passThrough
         }
+        KeyInjector.setInternalClipboardGuard = { [weak self] active in
+            self?.store.isInternalClipboardOperation = active
+        }
         KeyInjector.floatingCapsuleScreenRect = { [weak self] in
             guard let self, self.latestCapsuleFrameInCanvas.width > 10 else { return nil }
             let appKitLocalY = self.canvasSize.height - self.latestCapsuleFrameInCanvas.maxY
@@ -370,6 +376,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         KeyInjector.insertCommand(
             item.command,
+            displayLabel: item.label,
             autoSend: shouldSend,
             targetApp: tracker.lastExternalApp,
             autoFocus: store.autoFocusChatInput,
@@ -419,6 +426,18 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handlePaste(autoSend: Bool) {
         closePicker()
         KeyInjector.pasteIntoInputBox(
+            autoSend: autoSend,
+            targetApp: tracker.lastExternalApp,
+            autoFocus: store.autoFocusChatInput
+        ) { [weak self] ok, msg in
+            self?.store.showToast(msg, isWarning: !ok)
+        }
+    }
+
+    private func handlePasteHistoryItem(_ text: String, autoSend: Bool) {
+        closePicker()
+        KeyInjector.pasteSpecificText(
+            text,
             autoSend: autoSend,
             targetApp: tracker.lastExternalApp,
             autoFocus: store.autoFocusChatInput

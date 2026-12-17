@@ -430,9 +430,7 @@ struct FloatingBadgeView: View {
                         }
                     )
                     .onHover { hovering in
-                        if hovering {
-                            uiState.expandFromHover()
-                        } else {
+                        if !hovering {
                             withAnimation(.easeOut(duration: 0.10)) {
                                 hoverHint = nil
                                 hoveredId = nil
@@ -579,6 +577,9 @@ struct FloatingBadgeView: View {
         .buttonStyle(.plain)
         .onHover { hovering in
             hoveredId = hovering ? "__orb" : (hoveredId == "__orb" ? nil : hoveredId)
+            if hovering {
+                uiState.expandFromHover()
+            }
             updateHoverHint(
                 hovering: hovering,
                 key: "__orb",

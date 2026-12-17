@@ -101,39 +101,18 @@ final class GitHubUpdater: ObservableObject {
             store?.showToast("正在检查 GitHub 更新…")
         }
 
-        guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else {
-            isChecking = false
-            return
-        }
-
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("AGYCommandBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-
         Task {
             defer { self.isChecking = false }
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse else {
-                    if interactive { self.showErrorAlert("无法连接到 GitHub 服务器。") }
-                    return
-                }
-                if http.statusCode == 404 {
-                    self.lastCheckedDate = Date()
+                let release = try await self.fetchLatestRelease()
+                self.lastCheckedDate = Date()
+
+                guard let release else {
                     if interactive {
                         self.showInfoAlert(title: "暂无可下载的 Release", message: "当前版本：v\(self.currentVersion)\n仓库 \(self.repo) 尚未发布正式 Release。")
                     }
                     return
                 }
-                guard (200...299).contains(http.statusCode) else {
-                    if interactive {
-                        self.showErrorAlert("GitHub API 返回状态码 \(http.statusCode)，请稍后再试。")
-                    }
-                    return
-                }
-
-                let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
-                self.lastCheckedDate = Date()
 
                 if release.draft == true || release.prerelease == true {
                     if interactive {
@@ -161,6 +140,71 @@ final class GitHubUpdater: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Tier 1: GitHub Releases API (rich release notes).
+    /// Tier 2: Zero-rate-limit web redirect fallback (`github.com/<repo>/releases/latest` -> `/releases/tag/<tag>`),
+    /// ensuring updates always work even behind shared VPN/proxy IPs where api.github.com returns HTTP 403.
+    private func fetchLatestRelease() async throws -> GitHubRelease? {
+        if let apiURL = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") {
+            var request = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("AGYCommandBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse {
+                if http.statusCode == 404 {
+                    return nil
+                }
+                if (200...299).contains(http.statusCode),
+                   let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) {
+                    return release
+                }
+            }
+        }
+
+        // Fallback: follow github.com/<repo>/releases/latest redirect (no API rate limit)
+        return try await fetchLatestReleaseViaWebRedirect()
+    }
+
+    private func fetchLatestReleaseViaWebRedirect() async throws -> GitHubRelease? {
+        guard let latestURL = URL(string: "https://github.com/\(repo)/releases/latest") else {
+            return nil
+        }
+        var request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "HEAD"
+        request.setValue("AGYCommandBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200...399).contains(http.statusCode),
+              let finalURL = http.url else {
+            throw NSError(domain: "GitHubUpdater", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法访问 GitHub Releases 页面"])
+        }
+
+        let path = finalURL.path
+        guard let range = path.range(of: "/releases/tag/") else {
+            return nil
+        }
+        let tag = String(path[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !tag.isEmpty else { return nil }
+
+        let zipDownloadURL = "https://github.com/\(repo)/releases/download/\(tag)/AGYCommandBar-macOS.zip"
+        return GitHubRelease(
+            tagName: tag,
+            name: "AGY Command Bar \(tag)",
+            body: "检测到 GitHub 新版本 \(tag)（点击「立即下载并更新」自动拉取最新安装包并重启生效）。",
+            htmlURL: finalURL.absoluteString,
+            prerelease: false,
+            draft: false,
+            assets: [
+                GitHubAsset(
+                    name: "AGYCommandBar-macOS.zip",
+                    browserDownloadURL: zipDownloadURL,
+                    size: 0
+                )
+            ]
+        )
     }
 
     func promptAndInstallUpdate(_ release: GitHubRelease) {

@@ -13,7 +13,7 @@ enum KeyInjector {
         // If not trusted, clear any stale ghost TCC entry (from older ad-hoc builds) first
         // so System Settings won't display a stuck "ON" toggle that does nothing.
         if !AXIsProcessTrusted() {
-            let bundleId = Bundle.main.bundleIdentifier ?? "com.local.agy-command-bar"
+            let bundleId = Bundle.main.bundleIdentifier ?? "com.local.agent-bar"
             let reset = Process()
             reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
             reset.arguments = ["reset", "Accessibility", bundleId]

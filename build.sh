@@ -2,8 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="AGYCommandBar"
-VERSION="${VERSION:-1.0.0}"
+APP_NAME="AgentBar"
+BUNDLE_ID="com.local.agent-bar"
+VERSION="${VERSION:-2.0.0}"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -65,7 +66,9 @@ cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 if [ -z "$SIGN_IDENTITY" ]; then
-  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"AGYCommandBarSign"'; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"AgentBarSign"'; then
+    SIGN_IDENTITY="AgentBarSign"
+  elif security find-identity -v -p codesigning 2>/dev/null | grep -q '"AGYCommandBarSign"'; then
     SIGN_IDENTITY="AGYCommandBarSign"
   else
     SIGN_IDENTITY="-"
@@ -73,11 +76,7 @@ if [ -z "$SIGN_IDENTITY" ]; then
 fi
 
 echo "==> Code signing (identity: $SIGN_IDENTITY)..."
-if [ "$SIGN_IDENTITY" = "-" ]; then
-  codesign --force --deep --sign - --identifier "com.local.agy-command-bar" "$APP_BUNDLE"
-else
-  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.local.agy-command-bar" "$APP_BUNDLE"
-fi
+codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 
 if [ "$PACKAGE_RELEASE" -eq 1 ]; then
   echo "==> Packaging GitHub Release ZIP & DMG..."
@@ -93,7 +92,7 @@ if [ "$PACKAGE_RELEASE" -eq 1 ]; then
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_BUNDLE" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "AGY Command Bar" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  hdiutil create -volname "AgentBar" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
   rm -rf "$DMG_STAGE"
 
   echo "    ZIP: $ZIP_PATH"
@@ -104,7 +103,6 @@ if [ "$INSTALL_TO_APPLICATIONS" -eq 1 ]; then
   echo "==> Installing to /Applications/${APP_NAME}.app..."
   rm -rf "/Applications/${APP_NAME}.app"
   cp -R "$APP_BUNDLE" "/Applications/${APP_NAME}.app"
-  # Remove local build copy so LaunchServices & TCC never confuse duplicate bundles
   rm -rf "$APP_BUNDLE"
 fi
 

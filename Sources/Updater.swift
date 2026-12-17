@@ -35,7 +35,7 @@ struct GitHubRelease: Codable {
     }
 
     var preferredZipAsset: GitHubAsset? {
-        assets.first(where: { $0.name.lowercased().hasSuffix(".zip") && $0.name.lowercased().contains("agy") })
+        assets.first(where: { $0.name.lowercased().hasSuffix(".zip") && $0.name.lowercased().contains("agentbar") })
             ?? assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })
     }
 
@@ -68,8 +68,8 @@ final class GitHubUpdater: ObservableObject {
         self.store = store
         let info = Bundle.main.infoDictionary
         self.repo = (info?["GitHubRepo"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "xiaochen08/agy-command-bar"
-        self.currentVersion = (info?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+            ?? "xiaochen08/agent-bar"
+        self.currentVersion = (info?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
     }
 
     deinit {
@@ -80,7 +80,6 @@ final class GitHubUpdater: ObservableObject {
         URL(string: "https://github.com/\(repo)")!
     }
 
-    /// Starts an automatic background check shortly after launch and every 12 hours thereafter.
     func startAutomaticChecks() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
             self?.checkForUpdates(interactive: false)
@@ -142,14 +141,11 @@ final class GitHubUpdater: ObservableObject {
         }
     }
 
-    /// Tier 1: GitHub Releases API (rich release notes).
-    /// Tier 2: Zero-rate-limit web redirect fallback (`github.com/<repo>/releases/latest` -> `/releases/tag/<tag>`),
-    /// ensuring updates always work even behind shared VPN/proxy IPs where api.github.com returns HTTP 403.
     private func fetchLatestRelease() async throws -> GitHubRelease? {
         if let apiURL = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") {
             var request = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            request.setValue("AGYCommandBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+            request.setValue("AgentBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
             if let (data, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse {
@@ -163,7 +159,6 @@ final class GitHubUpdater: ObservableObject {
             }
         }
 
-        // Fallback: follow github.com/<repo>/releases/latest redirect (no API rate limit)
         return try await fetchLatestReleaseViaWebRedirect()
     }
 
@@ -173,7 +168,7 @@ final class GitHubUpdater: ObservableObject {
         }
         var request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "HEAD"
-        request.setValue("AGYCommandBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("AgentBar/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let (_, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse,
@@ -189,17 +184,17 @@ final class GitHubUpdater: ObservableObject {
         let tag = String(path[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !tag.isEmpty else { return nil }
 
-        let zipDownloadURL = "https://github.com/\(repo)/releases/download/\(tag)/AGYCommandBar-macOS.zip"
+        let zipDownloadURL = "https://github.com/\(repo)/releases/download/\(tag)/AgentBar-macOS.zip"
         return GitHubRelease(
             tagName: tag,
-            name: "AGY Command Bar \(tag)",
+            name: "AgentBar \(tag)",
             body: "检测到 GitHub 新版本 \(tag)（点击「立即下载并更新」自动拉取最新安装包并重启生效）。",
             htmlURL: finalURL.absoluteString,
             prerelease: false,
             draft: false,
             assets: [
                 GitHubAsset(
-                    name: "AGYCommandBar-macOS.zip",
+                    name: "AgentBar-macOS.zip",
                     browserDownloadURL: zipDownloadURL,
                     size: 0
                 )
@@ -246,11 +241,10 @@ final class GitHubUpdater: ObservableObject {
             return
         }
 
-        // Determine target install path: replace current .app unless running from read-only DMG/volume
         let currentAppURL = Bundle.main.bundleURL
         let targetAppURL: URL
         if currentAppURL.path.hasPrefix("/Volumes/") || !FileManager.default.isWritableFile(atPath: currentAppURL.deletingLastPathComponent().path) {
-            targetAppURL = URL(fileURLWithPath: "/Applications/AGYCommandBar.app")
+            targetAppURL = URL(fileURLWithPath: "/Applications/AgentBar.app")
         } else {
             targetAppURL = currentAppURL
         }
@@ -261,7 +255,7 @@ final class GitHubUpdater: ObservableObject {
         Task {
             do {
                 let tmpRoot = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("agy-command-bar-update-\(UUID().uuidString)", isDirectory: true)
+                    .appendingPathComponent("agent-bar-update-\(UUID().uuidString)", isDirectory: true)
                 try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
 
                 let (tempDownloadedURL, response) = try await URLSession.shared.download(from: downloadURL)
@@ -280,11 +274,10 @@ final class GitHubUpdater: ObservableObject {
                 try await Self.extractZip(zipURL: zipURL, to: extractDir)
 
                 guard let newAppURL = Self.findAppBundle(in: extractDir) else {
-                    throw NSError(domain: "GitHubUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "压缩包中未找到 AGYCommandBar.app"])
+                    throw NSError(domain: "GitHubUpdater", code: 2, userInfo: [NSLocalizedDescriptionKey: "压缩包中未找到 AgentBar.app"])
                 }
 
-                // Verify executable exists inside extracted .app
-                let execPath = newAppURL.appendingPathComponent("Contents/MacOS/AGYCommandBar").path
+                let execPath = newAppURL.appendingPathComponent("Contents/MacOS/AgentBar").path
                 guard FileManager.default.isExecutableFile(atPath: execPath) else {
                     throw NSError(domain: "GitHubUpdater", code: 3, userInfo: [NSLocalizedDescriptionKey: "新版本应用包不完整"])
                 }
@@ -375,9 +368,8 @@ final class GitHubUpdater: ObservableObject {
         if mv "$NEW_APP" "$TARGET_APP"; then
           rm -rf "$BACKUP"
           /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-          # If ad-hoc signed, clear stale CDHash TCC cache so System Settings won't show a broken 'ON' toggle
           if /usr/bin/codesign -dv "$TARGET_APP" 2>&1 | grep -q "Signature=adhoc"; then
-            /usr/bin/tccutil reset Accessibility com.local.agy-command-bar 2>/dev/null || true
+            /usr/bin/tccutil reset Accessibility com.local.agent-bar 2>/dev/null || true
           fi
           /usr/bin/open -n "$TARGET_APP"
         else

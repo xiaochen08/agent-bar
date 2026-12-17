@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -9,12 +10,38 @@ enum CommandCategory: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum AgentProfile: String, Codable, CaseIterable, Identifiable {
+    case auto = "auto"
+    case antigravity = "antigravity"
+    case codex = "codex"
+    case claude = "claude"
+    case universal = "universal"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "自动识别当前应用"
+        case .antigravity: return "Antigravity"
+        case .codex: return "Codex"
+        case .claude: return "Claude"
+        case .universal: return "通用全能"
+        }
+    }
+}
+
+enum VisibilityMode: String, Codable, CaseIterable {
+    case alwaysOn = "alwaysOn"         // Available in every app & browser (default)
+    case aiAndDevApps = "aiAndDevApps" // Only in recognized AI agents, terminals, IDEs & whitelisted apps
+}
+
 struct CommandItem: Identifiable, Codable, Equatable {
     let id: String
     var command: String          // e.g. "/plan" or custom text
     var label: String            // Short label shown on pill, e.g. "/plan"
     var summary: String          // Description shown in tooltip & picker
     var category: CommandCategory
+    var sourceTag: String? = nil // e.g. "Antigravity", "Codex", "Claude", "Cursor", "通用"
     var isCustom: Bool = false
 
     static func normalizedCommand(_ raw: String) -> String {
@@ -29,9 +56,7 @@ struct CommandItem: Identifiable, Codable, Equatable {
     }
 }
 
-/// Items that remain permanently visible outside the collapsed corner badge.
-/// Users can freely add, remove, or swap these between built-in actions (Copy/Paste/Cut/Clear/Mode)
-/// and any slash command or custom command.
+/// Items permanently visible outside the collapsed corner badge.
 enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
     case copyAll
     case paste
@@ -39,7 +64,7 @@ enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
     case cutAll
     case clearInput
     case modeToggle
-    case command(String) // CommandItem.id
+    case command(String)
 
     var id: String {
         switch self {
@@ -54,7 +79,7 @@ enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
     }
 
     static let builtInActionSlots: [RestingSlot] = [
-        .copyAll, .paste, .doubaoVoice, .cutAll, .clearInput, .modeToggle
+        .copyAll, .paste, .doubaoVoice, .cutAll, .clearInput
     ]
 
     var builtInTitle: String? {
@@ -83,26 +108,43 @@ enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
 }
 
 enum ExpandDirection: String, Codable, CaseIterable {
-    case left = "left"   // Docked on right corner, springs open to the left
-    case right = "right" // Docked on left corner, springs open to the right
+    case left = "left"
+    case right = "right"
+}
+
+struct SavedOffset: Codable, Equatable {
+    var x: Double
+    var y: Double
+
+    var cgPoint: CGPoint { CGPoint(x: x, y: y) }
+    init(_ pt: CGPoint) {
+        self.x = Double(pt.x)
+        self.y = Double(pt.y)
+    }
 }
 
 struct PersistedConfig: Codable {
-    var pinnedIds: [String]
+    var pinnedIds: [String]?
     var restingSlots: [RestingSlot]?
-    var customCommands: [CommandItem]
-    var autoSend: Bool
-    var onlyShowForAntigravity: Bool
-    var followAntigravityWindow: Bool
+    var customCommands: [CommandItem]?
+    var autoSend: Bool?
+    var visibilityMode: VisibilityMode?
+    var followActiveWindow: Bool?
     var expandDirection: ExpandDirection?
-    var offsetX: Double
-    var offsetY: Double
+    var preferredProfile: AgentProfile?
+    var whitelistedBundleIds: [String]?
+    var offsetsByApp: [String: SavedOffset]?
+    var defaultOffsetX: Double?
+    var defaultOffsetY: Double?
+    // Legacy migration fields from agy-command-bar
+    var offsetX: Double?
+    var offsetY: Double?
 }
 
 @MainActor
 final class CommandStore: ObservableObject {
     @Published var allCommands: [CommandItem] = []
-    @Published var pinnedIds: [String] = [] {
+    @Published var customPinnedIds: [String]? = nil {
         didSet { saveConfig() }
     }
     @Published var restingSlots: [RestingSlot] = [.copyAll, .paste, .doubaoVoice] {
@@ -117,20 +159,33 @@ final class CommandStore: ObservableObject {
     @Published var autoSend: Bool = false {
         didSet { saveConfig() }
     }
-    @Published var onlyShowForAntigravity: Bool = true {
+    @Published var visibilityMode: VisibilityMode = .alwaysOn {
         didSet { saveConfig() }
     }
-    @Published var followAntigravityWindow: Bool = true {
+    @Published var followActiveWindow: Bool = true {
         didSet { saveConfig() }
     }
     @Published var expandDirection: ExpandDirection = .right {
         didSet { saveConfig() }
     }
-    /// Offset relative to Antigravity window's bottom-left corner (when expanding right)
-    /// or bottom-right corner (when expanding left).
-    @Published var badgeOffset: CGPoint = CGPoint(x: 276, y: 158) {
+    @Published var preferredProfile: AgentProfile = .auto {
         didSet { saveConfig() }
     }
+    @Published var whitelistedBundleIds: [String] = [] {
+        didSet { saveConfig() }
+    }
+    @Published var offsetsByApp: [String: SavedOffset] = [:] {
+        didSet { saveConfig() }
+    }
+    @Published var defaultBadgeOffset: CGPoint = CGPoint(x: 276, y: 158) {
+        didSet { saveConfig() }
+    }
+
+    // Live active target app context
+    @Published var activeAppName: String = "通用窗口"
+    @Published var activeAppBundleId: String = "default"
+    @Published var detectedProfile: AgentProfile = .universal
+
     @Published var toastMessage: String? = nil
     @Published var toastIsWarning: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
@@ -141,39 +196,88 @@ final class CommandStore: ObservableObject {
     private var isLoadingConfig = false
 
     static let maxRestingSlots = 4
-
-    static let defaultPinnedIds: [String] = [
-        "builtin:/plan",
-        "builtin:/compact",
-        "builtin:/boost",
-        "builtin:/goal",
-        "builtin:/grill-me",
-        "builtin:/browser",
-        "builtin:/learn"
-    ]
-
     static let defaultRestingSlots: [RestingSlot] = [.copyAll, .paste, .doubaoVoice]
 
+    // Built-in slash commands across Antigravity, Codex, Claude, Cursor, OpenCode, etc.
     static let builtInCommands: [CommandItem] = [
-        CommandItem(id: "builtin:/plan", command: "/plan", label: "/plan", summary: "先制定分步计划再执行复杂任务", category: .builtin),
-        CommandItem(id: "builtin:/compact", command: "/compact", label: "/compact", summary: "压缩并总结当前对话上下文，释放窗口", category: .builtin),
-        CommandItem(id: "builtin:/boost", command: "/boost", label: "/boost", summary: "深度思考、多视角规划与严格验证", category: .builtin),
-        CommandItem(id: "builtin:/goal", command: "/goal", label: "/goal", summary: "长时间自主推进，直到目标彻底完成", category: .builtin),
-        CommandItem(id: "builtin:/grill-me", command: "/grill-me", label: "/grill-me", summary: "通过交互式追问访谈对齐需求与方案", category: .builtin),
-        CommandItem(id: "builtin:/teamwork", command: "/teamwork", label: "/teamwork", summary: "启动多 Agent 团队协作完成大项目", category: .builtin),
-        CommandItem(id: "builtin:/browser", command: "/browser", label: "/browser", summary: "打开或操控内置浏览器完成网页任务", category: .builtin),
-        CommandItem(id: "builtin:/schedule", command: "/schedule", label: "/schedule", summary: "创建定时循环任务或一次性延时提醒", category: .builtin),
-        CommandItem(id: "builtin:/learn", command: "/learn", label: "/learn", summary: "将本次经验沉淀为持久化规则或配置", category: .builtin),
-        CommandItem(id: "builtin:/plugin", command: "/plugin", label: "/plugin", summary: "管理、创建或启停 Antigravity 插件", category: .builtin),
-        CommandItem(id: "builtin:/automation", command: "/automation", label: "/automation", summary: "设计、创建或排查后台定时自动化任务", category: .builtin),
-        CommandItem(id: "builtin:/swarm", command: "/swarm", label: "/swarm", summary: "启动多 Agent 蜂群协同看板", category: .builtin)
+        // Shared cross-agent high-frequency commands
+        CommandItem(id: "builtin:/plan", command: "/plan", label: "/plan", summary: "先制定分步计划再执行复杂任务（通用）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/compact", command: "/compact", label: "/compact", summary: "压缩并总结当前对话上下文，释放窗口（通用）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/clear", command: "/clear", label: "/clear", summary: "清空当前会话上下文重新开始（Codex / Claude）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/review", command: "/review", label: "/review", summary: "审查当前代码改动与潜在问题（Codex / Claude）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/model", command: "/model", label: "/model", summary: "切换当前使用的 AI 模型（Codex / Claude）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/status", command: "/status", label: "/status", summary: "查看当前会话状态、上下文与用量（Codex / Claude）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/diff", command: "/diff", label: "/diff", summary: "查看当前工作区代码差异（Codex）", category: .builtin, sourceTag: "Codex"),
+        CommandItem(id: "builtin:/mcp", command: "/mcp", label: "/mcp", summary: "查看与管理已连接的 MCP 服务（Codex / Claude）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/init", command: "/init", label: "/init", summary: "为当前项目初始化 AGENTS.md / CLAUDE.md 指令文件", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/new", command: "/new", label: "/new", summary: "开启全新对话会话（Codex）", category: .builtin, sourceTag: "Codex"),
+        CommandItem(id: "builtin:/permissions", command: "/permissions", label: "/permissions", summary: "查看或调整工具执行与审批权限（Codex / Claude）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/memory", command: "/memory", label: "/memory", summary: "查看或编辑项目与全局记忆文件（Claude）", category: .builtin, sourceTag: "Claude"),
+        CommandItem(id: "builtin:/cost", command: "/cost", label: "/cost", summary: "查看当前会话 Token 消耗与费用统计（Claude）", category: .builtin, sourceTag: "Claude"),
+        CommandItem(id: "builtin:/resume", command: "/resume", label: "/resume", summary: "恢复历史对话会话（Claude / Codex）", category: .builtin, sourceTag: "通用"),
+        CommandItem(id: "builtin:/fork", command: "/fork", label: "/fork", summary: "从当前节点分叉出一条新对话（Codex）", category: .builtin, sourceTag: "Codex"),
+
+        // Antigravity-specific built-in commands
+        CommandItem(id: "builtin:/boost", command: "/boost", label: "/boost", summary: "深度思考、多视角规划与严格验证（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
+        CommandItem(id: "builtin:/goal", command: "/goal", label: "/goal", summary: "长时间自主推进，直到目标彻底完成（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
+        CommandItem(id: "builtin:/grill-me", command: "/grill-me", label: "/grill-me", summary: "交互式追问访谈对齐需求与方案（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
+        CommandItem(id: "builtin:/teamwork", command: "/teamwork", label: "/teamwork", summary: "多 Agent 团队协作完成复杂项目（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
+        CommandItem(id: "builtin:/browser", command: "/browser", label: "/browser", summary: "操控内置浏览器完成网页任务（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
+        CommandItem(id: "builtin:/schedule", command: "/schedule", label: "/schedule", summary: "创建定时循环任务或延迟提醒（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
+        CommandItem(id: "builtin:/learn", command: "/learn", label: "/learn", summary: "将本次经验沉淀为持久化规则（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
+        CommandItem(id: "builtin:/plugin", command: "/plugin", label: "/plugin", summary: "管理、创建或启停插件（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
+        CommandItem(id: "builtin:/swarm", command: "/swarm", label: "/swarm", summary: "启动多 Agent 蜂群协同看板（Antigravity）", category: .builtin, sourceTag: "Antigravity")
     ]
 
+    static func defaultPinnedIds(for profile: AgentProfile) -> [String] {
+        switch profile {
+        case .antigravity:
+            return [
+                "builtin:/plan", "builtin:/compact", "builtin:/boost",
+                "builtin:/goal", "builtin:/grill-me", "builtin:/browser", "builtin:/learn"
+            ]
+        case .codex:
+            return [
+                "builtin:/plan", "builtin:/review", "builtin:/compact",
+                "builtin:/diff", "builtin:/model", "builtin:/status", "builtin:/new"
+            ]
+        case .claude:
+            return [
+                "builtin:/plan", "builtin:/compact", "builtin:/clear",
+                "builtin:/review", "builtin:/model", "builtin:/memory", "builtin:/mcp"
+            ]
+        case .universal, .auto:
+            return [
+                "builtin:/plan", "builtin:/compact", "builtin:/review",
+                "builtin:/clear", "builtin:/model", "builtin:/status", "builtin:/mcp"
+            ]
+        }
+    }
+
+    var effectiveProfile: AgentProfile {
+        preferredProfile == .auto ? detectedProfile : preferredProfile
+    }
+
+    var activePinnedIds: [String] {
+        if let custom = customPinnedIds, !custom.isEmpty {
+            return custom
+        }
+        return Self.defaultPinnedIds(for: effectiveProfile)
+    }
+
+    var pinnedCommands: [CommandItem] {
+        let lookup = Dictionary(uniqueKeysWithValues: allCommands.map { ($0.id, $0) })
+        return activePinnedIds.compactMap { lookup[$0] }
+    }
+
     private var configURL: URL {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config", isDirectory: true)
-            .appendingPathComponent("agy-command-bar", isDirectory: true)
-        return dir.appendingPathComponent("config.json")
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/agent-bar/config.json")
+    }
+
+    private var legacyConfigURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/agy-command-bar/config.json")
     }
 
     init() {
@@ -183,10 +287,29 @@ final class CommandStore: ObservableObject {
         hasAccessibilityPermission = KeyInjector.isAccessibilityTrusted()
     }
 
-    var pinnedCommands: [CommandItem] {
-        let lookup = Dictionary(uniqueKeysWithValues: allCommands.map { ($0.id, $0) })
-        return pinnedIds.compactMap { lookup[$0] }
+    // MARK: - Per-App Position Memory
+
+    func badgeOffset(for bundleId: String) -> CGPoint {
+        if let saved = offsetsByApp[bundleId] {
+            return saved.cgPoint
+        }
+        // Smart default position based on app layout
+        if bundleId.lowercased().contains("antigravity") {
+            return expandDirection == .right ? CGPoint(x: 276, y: 158) : CGPoint(x: -24, y: 158)
+        }
+        return expandDirection == .right ? CGPoint(x: 42, y: 130) : CGPoint(x: -24, y: 130)
     }
+
+    func saveBadgeOffset(_ point: CGPoint, for bundleId: String) {
+        offsetsByApp[bundleId] = SavedOffset(point)
+    }
+
+    func resetBadgeOffset(for bundleId: String) {
+        offsetsByApp.removeValue(forKey: bundleId)
+        showToast("已重置「\(activeAppName)」的角标位置")
+    }
+
+    // MARK: - Command & Pin Management
 
     func command(for id: String) -> CommandItem? {
         allCommands.first { $0.id == id }
@@ -201,20 +324,28 @@ final class CommandStore: ObservableObject {
     }
 
     func isPinned(_ item: CommandItem) -> Bool {
-        pinnedIds.contains(item.id)
+        activePinnedIds.contains(item.id)
     }
 
     func togglePin(_ item: CommandItem) {
-        if let idx = pinnedIds.firstIndex(of: item.id) {
-            pinnedIds.remove(at: idx)
+        var list = activePinnedIds
+        if let idx = list.firstIndex(of: item.id) {
+            list.remove(at: idx)
+            customPinnedIds = list
             showToast("已取消置顶 \(item.label)")
         } else {
-            pinnedIds.append(item.id)
+            list.append(item.id)
+            customPinnedIds = list
             showToast("已置顶 \(item.label)")
         }
     }
 
-    // MARK: - Resting Slot Customization
+    func resetPinnedToAutoProfile() {
+        customPinnedIds = nil
+        showToast("已恢复按当前智能体自动匹配常用命令")
+    }
+
+    // MARK: - Resting Slots
 
     func isInRestingSlots(_ slot: RestingSlot) -> Bool {
         restingSlots.contains(slot)
@@ -250,6 +381,18 @@ final class CommandStore: ObservableObject {
         showToast("角标常驻已恢复默认（复制 / 粘贴 / 豆包语音）")
     }
 
+    // MARK: - Whitelist Management
+
+    func toggleWhitelist(bundleId: String, appName: String) {
+        if let idx = whitelistedBundleIds.firstIndex(of: bundleId) {
+            whitelistedBundleIds.remove(at: idx)
+            showToast("已将「\(appName)」移出显示白名单")
+        } else {
+            whitelistedBundleIds.append(bundleId)
+            showToast("已将「\(appName)」加入显示白名单")
+        }
+    }
+
     // MARK: - Custom Commands
 
     func addCustomCommand(command: String, label: String, summary: String) {
@@ -263,28 +406,29 @@ final class CommandStore: ObservableObject {
             label: cleanLabel,
             summary: cleanSummary,
             category: .custom,
+            sourceTag: "自定义",
             isCustom: true
         )
         customCommands.append(newItem)
-        pinnedIds.append(newItem.id)
+        var list = activePinnedIds
+        list.append(newItem.id)
+        customPinnedIds = list
         showToast("已添加并置顶 \(cleanLabel)")
     }
 
     func removeCustomCommand(_ item: CommandItem) {
         customCommands.removeAll { $0.id == item.id }
-        pinnedIds.removeAll { $0 == item.id }
+        if var list = customPinnedIds {
+            list.removeAll { $0 == item.id }
+            customPinnedIds = list.isEmpty ? nil : list
+        }
         restingSlots.removeAll { $0 == .command(item.id) }
         showToast("已删除 \(item.label)")
     }
 
     func refreshSkills() {
-        discoveredSkills = SkillScanner.scanAllSkills()
+        discoveredSkills = UniversalSkillScanner.scanAllSkills()
         rebuildAllCommands()
-    }
-
-    func resetBadgeOffset() {
-        badgeOffset = expandDirection == .right ? CGPoint(x: 276, y: 158) : CGPoint(x: -24, y: 158)
-        showToast("已重置角标位置")
     }
 
     func refreshClipboardPreview() {
@@ -341,47 +485,66 @@ final class CommandStore: ObservableObject {
         isLoadingConfig = true
         defer { isLoadingConfig = false }
 
-        guard let data = try? Data(contentsOf: configURL),
+        let targetData = (try? Data(contentsOf: configURL)) ?? (try? Data(contentsOf: legacyConfigURL))
+        guard let data = targetData,
               let cfg = try? JSONDecoder().decode(PersistedConfig.self, from: data) else {
-            pinnedIds = Self.defaultPinnedIds
+            customPinnedIds = nil
             restingSlots = Self.defaultRestingSlots
             customCommands = []
             autoSend = false
-            onlyShowForAntigravity = true
-            followAntigravityWindow = true
+            visibilityMode = .alwaysOn
+            followActiveWindow = true
             expandDirection = .right
-            badgeOffset = CGPoint(x: 276, y: 158)
+            preferredProfile = .auto
+            whitelistedBundleIds = []
+            offsetsByApp = [:]
             return
         }
 
-        pinnedIds = cfg.pinnedIds.isEmpty ? Self.defaultPinnedIds : cfg.pinnedIds
-        restingSlots = cfg.restingSlots ?? Self.defaultRestingSlots
-        customCommands = cfg.customCommands
-        autoSend = cfg.autoSend
-        onlyShowForAntigravity = cfg.onlyShowForAntigravity
-        followAntigravityWindow = cfg.followAntigravityWindow
-        // Migrate previous default (.left, x: -24, y: 152) to the new natural left-to-right default
-        if cfg.expandDirection == .left && cfg.offsetX == -24 && cfg.offsetY == 152 {
-            expandDirection = .right
-            badgeOffset = CGPoint(x: 276, y: 158)
+        // Only keep customPinnedIds if it wasn't just the old Antigravity-only default list
+        let legacyDefaults = Set([
+            "builtin:/plan", "builtin:/compact", "builtin:/boost",
+            "builtin:/goal", "builtin:/grill-me", "builtin:/browser", "builtin:/learn"
+        ])
+        if let savedPins = cfg.pinnedIds, !savedPins.isEmpty, Set(savedPins) != legacyDefaults {
+            customPinnedIds = savedPins
         } else {
-            expandDirection = cfg.expandDirection ?? .right
-            badgeOffset = CGPoint(x: cfg.offsetX, y: cfg.offsetY)
+            customPinnedIds = nil
+        }
+
+        restingSlots = cfg.restingSlots ?? Self.defaultRestingSlots
+        customCommands = cfg.customCommands ?? []
+        autoSend = cfg.autoSend ?? false
+        visibilityMode = cfg.visibilityMode ?? .alwaysOn
+        followActiveWindow = cfg.followActiveWindow ?? true
+        expandDirection = cfg.expandDirection ?? .right
+        preferredProfile = cfg.preferredProfile ?? .auto
+        whitelistedBundleIds = cfg.whitelistedBundleIds ?? []
+        offsetsByApp = cfg.offsetsByApp ?? [:]
+
+        // Migrate legacy Antigravity offset cleanly
+        if offsetsByApp.isEmpty, let ox = cfg.offsetX, let oy = cfg.offsetY {
+            offsetsByApp["com.google.antigravity"] = SavedOffset(CGPoint(x: ox, y: oy))
         }
     }
 
     private func saveConfig() {
         guard !isLoadingConfig else { return }
         let cfg = PersistedConfig(
-            pinnedIds: pinnedIds,
+            pinnedIds: customPinnedIds,
             restingSlots: restingSlots,
             customCommands: customCommands,
             autoSend: autoSend,
-            onlyShowForAntigravity: onlyShowForAntigravity,
-            followAntigravityWindow: followAntigravityWindow,
+            visibilityMode: visibilityMode,
+            followActiveWindow: followActiveWindow,
             expandDirection: expandDirection,
-            offsetX: Double(badgeOffset.x),
-            offsetY: Double(badgeOffset.y)
+            preferredProfile: preferredProfile,
+            whitelistedBundleIds: whitelistedBundleIds,
+            offsetsByApp: offsetsByApp,
+            defaultOffsetX: Double(defaultBadgeOffset.x),
+            defaultOffsetY: Double(defaultBadgeOffset.y),
+            offsetX: nil,
+            offsetY: nil
         )
         let dir = configURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -393,56 +556,93 @@ final class CommandStore: ObservableObject {
     }
 }
 
-enum SkillScanner {
+// MARK: - Universal Multi-Agent Skill & Command Scanner
+
+enum UniversalSkillScanner {
+    private struct SkillSource {
+        let root: URL
+        let tag: String
+        let isFlatMarkdownCommands: Bool
+    }
+
     static func scanAllSkills() -> [CommandItem] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
 
-        var skillFiles: [URL] = []
+        var sources: [SkillSource] = [
+            // Shared / User custom skills
+            SkillSource(root: home.appendingPathComponent(".agents/skills"), tag: "通用", isFlatMarkdownCommands: false),
+            SkillSource(root: home.appendingPathComponent(".gemini/config/skills"), tag: "Antigravity", isFlatMarkdownCommands: false),
+            // Codex skills
+            SkillSource(root: home.appendingPathComponent(".codex/skills"), tag: "Codex", isFlatMarkdownCommands: false),
+            // Claude Code skills & slash commands
+            SkillSource(root: home.appendingPathComponent(".claude/skills"), tag: "Claude", isFlatMarkdownCommands: false),
+            SkillSource(root: home.appendingPathComponent(".claude/commands"), tag: "Claude", isFlatMarkdownCommands: true),
+            // Cursor skills & commands
+            SkillSource(root: home.appendingPathComponent(".cursor/skills"), tag: "Cursor", isFlatMarkdownCommands: false),
+            SkillSource(root: home.appendingPathComponent(".cursor/skills-cursor"), tag: "Cursor", isFlatMarkdownCommands: false),
+            SkillSource(root: home.appendingPathComponent(".cursor/commands"), tag: "Cursor", isFlatMarkdownCommands: true),
+            // OpenCode skills & commands
+            SkillSource(root: home.appendingPathComponent(".config/opencode/skills"), tag: "OpenCode", isFlatMarkdownCommands: false),
+            SkillSource(root: home.appendingPathComponent(".config/opencode/commands"), tag: "OpenCode", isFlatMarkdownCommands: true)
+        ]
 
-        collectSkillFiles(in: home.appendingPathComponent(".gemini/config/skills"), into: &skillFiles)
-        collectSkillFiles(in: home.appendingPathComponent(".agents/skills"), into: &skillFiles)
-        let pluginsDir = home.appendingPathComponent(".gemini/config/plugins")
-        if let plugins = try? fm.contentsOfDirectory(at: pluginsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+        // Antigravity plugin skills
+        let agyPluginsDir = home.appendingPathComponent(".gemini/config/plugins")
+        if let plugins = try? fm.contentsOfDirectory(at: agyPluginsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
             for plugin in plugins {
-                collectSkillFiles(in: plugin.appendingPathComponent("skills"), into: &skillFiles)
+                sources.append(SkillSource(root: plugin.appendingPathComponent("skills"), tag: "Antigravity", isFlatMarkdownCommands: false))
             }
         }
-        collectSkillFiles(in: home.appendingPathComponent(".gemini/antigravity/builtin/skills"), into: &skillFiles)
+
+        // Antigravity built-in skills (lowest priority)
+        sources.append(SkillSource(root: home.appendingPathComponent(".gemini/antigravity/builtin/skills"), tag: "Antigravity", isFlatMarkdownCommands: false))
 
         var seenNames = Set<String>()
         var items: [CommandItem] = []
 
-        for fileURL in skillFiles {
-            guard let parsed = parseSkillFile(fileURL) else { continue }
-            let key = parsed.name.lowercased()
-            guard !seenNames.contains(key) else { continue }
-            seenNames.insert(key)
+        for source in sources {
+            let files = collectFiles(for: source)
+            for fileURL in files {
+                guard let parsed = parseSkillOrCommandFile(fileURL, isFlatCommand: source.isFlatMarkdownCommands) else { continue }
+                let key = parsed.name.lowercased()
+                guard !seenNames.contains(key) else { continue }
+                seenNames.insert(key)
 
-            let slash = "/" + parsed.name
-            items.append(CommandItem(
-                id: "skill:\(slash)",
-                command: slash,
-                label: slash,
-                summary: parsed.description.isEmpty ? "本地 Skill 命令" : parsed.description,
-                category: .skill
-            ))
+                let slash = "/" + parsed.name
+                items.append(CommandItem(
+                    id: "skill:\(slash)",
+                    command: slash,
+                    label: slash,
+                    summary: parsed.description.isEmpty ? "\(source.tag) 本地 Skill 命令" : parsed.description,
+                    category: .skill,
+                    sourceTag: source.tag
+                ))
+            }
         }
 
         return items.sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
     }
 
-    private static func collectSkillFiles(in rootDir: URL, into output: inout [URL]) {
+    private static func collectFiles(for source: SkillSource) -> [URL] {
         let fm = FileManager.default
-        guard let children = try? fm.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
-            return
+        guard let children = try? fm.contentsOfDirectory(at: source.root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return []
         }
+        var results: [URL] = []
         for child in children {
-            let skillMd = child.appendingPathComponent("SKILL.md")
-            if fm.fileExists(atPath: skillMd.path) {
-                output.append(skillMd)
+            if source.isFlatMarkdownCommands {
+                if child.pathExtension.lowercased() == "md" {
+                    results.append(child)
+                }
+            } else {
+                let skillMd = child.appendingPathComponent("SKILL.md")
+                if fm.fileExists(atPath: skillMd.path) {
+                    results.append(skillMd)
+                }
             }
         }
+        return results
     }
 
     private struct ParsedSkill {
@@ -450,58 +650,65 @@ enum SkillScanner {
         let description: String
     }
 
-    private static func parseSkillFile(_ url: URL) -> ParsedSkill? {
+    private static func parseSkillOrCommandFile(_ url: URL, isFlatCommand: Bool) -> ParsedSkill? {
         guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         let lines = content.components(separatedBy: .newlines)
-        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else { return nil }
 
         var name = ""
         var description = ""
         var disableSlash = false
-        var collectingMultilineDescription = false
 
-        for idx in 1..<lines.count {
-            let rawLine = lines[idx]
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed == "---" { break }
+        if lines.first?.trimmingCharacters(in: .whitespaces) == "---" {
+            var collectingMultilineDescription = false
+            for idx in 1..<lines.count {
+                let rawLine = lines[idx]
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed == "---" { break }
 
-            if collectingMultilineDescription {
-                if rawLine.hasPrefix("  ") || rawLine.hasPrefix("\t") || trimmed.isEmpty {
-                    if !trimmed.isEmpty {
-                        description += (description.isEmpty ? "" : " ") + trimmed
-                    }
-                    continue
-                } else {
-                    collectingMultilineDescription = false
-                }
-            }
-
-            if let colonIdx = trimmed.firstIndex(of: ":") {
-                let key = trimmed[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
-                let value = trimmed[trimmed.index(after: colonIdx)...]
-                    .trimmingCharacters(in: .whitespaces)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-
-                switch key {
-                case "name":
-                    name = value
-                case "description":
-                    if value == ">-" || value == ">" || value == "|-" || value == "|" || value.isEmpty {
-                        collectingMultilineDescription = true
+                if collectingMultilineDescription {
+                    if rawLine.hasPrefix("  ") || rawLine.hasPrefix("\t") || trimmed.isEmpty {
+                        if !trimmed.isEmpty {
+                            description += (description.isEmpty ? "" : " ") + trimmed
+                        }
+                        continue
                     } else {
-                        description = value
+                        collectingMultilineDescription = false
                     }
-                case "disable-slash-command":
-                    disableSlash = (value.lowercased() == "true")
-                default:
-                    break
+                }
+
+                if let colonIdx = trimmed.firstIndex(of: ":") {
+                    let key = trimmed[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+                    let value = trimmed[trimmed.index(after: colonIdx)...]
+                        .trimmingCharacters(in: .whitespaces)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+
+                    switch key {
+                    case "name":
+                        name = value
+                    case "description":
+                        if value == ">-" || value == ">" || value == "|-" || value == "|" || value.isEmpty {
+                            collectingMultilineDescription = true
+                        } else {
+                            description = value
+                        }
+                    case "disable-slash-command":
+                        disableSlash = (value.lowercased() == "true")
+                    default:
+                        break
+                    }
                 }
             }
+        } else if !isFlatCommand {
+            return nil
         }
 
         if disableSlash { return nil }
         if name.isEmpty {
-            name = url.deletingLastPathComponent().lastPathComponent
+            if isFlatCommand {
+                name = url.deletingPathExtension().lastPathComponent
+            } else {
+                name = url.deletingLastPathComponent().lastPathComponent
+            }
         }
         return ParsedSkill(name: name, description: description)
     }

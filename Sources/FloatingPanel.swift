@@ -622,10 +622,10 @@ struct FloatingBadgeView: View {
                 hint: !store.hasAccessibilityPermission
                     ? HoverHint(badge: "点击授权", description: "打开系统设置 → 隐私与安全性 → 辅助功能")
                     : HoverHint(
-                        badge: uiState.isLockedOpen ? "已锁定展开" : "快捷角标",
+                        badge: "AgentBar · \(store.activeAppName)",
                         description: uiState.isLockedOpen
-                            ? "单击收回 · 按住空白边缘可自由拖动"
-                            : "悬停自动展开 · 单击锁定常驻 · 边缘可拖动"
+                            ? "已锁定展开 · 单击收回 · 边缘拖动为当前应用记忆位置"
+                            : "单击锁定展开 · 边缘拖动可为当前应用单独记忆位置"
                     )
             )
         }
@@ -860,7 +860,7 @@ struct FloatingBadgeView: View {
                 updateHoverHint(
                     hovering: hovering,
                     key: "__perm",
-                    hint: HoverHint(badge: "需要授权", description: "开启 macOS 辅助功能权限以注入命令与复制粘贴")
+                    hint: HoverHint(badge: "需要授权", description: "开启 macOS 辅助功能权限以向当前应用注入命令与复制粘贴")
                 )
             }
         }
@@ -1029,7 +1029,7 @@ struct CommandPickerView: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                TextField("搜索 / 命令或本地 Skills…", text: $searchText)
+                TextField("搜索全部智能体 / 命令或本地 Skills…", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .focused($searchFocused)
@@ -1114,7 +1114,7 @@ struct CommandPickerView: View {
 
                 HStack(spacing: 6) {
                     if store.restingSlots.isEmpty {
-                        Text("未设置常驻项（收起时仅显示 Gemini 角标）")
+                        Text("未设置常驻项（收起时仅显示 AgentBar 角标）")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary.opacity(0.8))
                     } else {
@@ -1324,6 +1324,18 @@ private struct FlatPickerRowView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if let tag = item.sourceTag, !tag.isEmpty {
+                Text(tag)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.primary.opacity(0.06))
+                    )
+            }
 
             Button(action: onToggleResting) {
                 Image(systemName: isInResting ? "star.fill" : "star")

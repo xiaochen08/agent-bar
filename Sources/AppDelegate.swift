@@ -4,7 +4,7 @@ import SwiftUI
 
 @main
 @MainActor
-final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let store = CommandStore()
     private let uiState = BadgeUIState()
     private var updater: GitHubUpdater!
@@ -29,7 +29,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func main() {
         let app = NSApplication.shared
-        let delegate = AGYCommandBarApp()
+        let delegate = AgentBarApp()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
         app.run()
@@ -96,10 +96,9 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hostingView = ClickThroughHostingView(rootView: badgeView)
         hostingView.frame = NSRect(origin: .zero, size: canvasSize)
         hostingView.autoresizingMask = [.width, .height]
-        // Default safe hit rect before first layout pass
         hostingView.activeHitRect = store.expandDirection == .right
-            ? CGRect(x: 4, y: 4, width: 150, height: 52)
-            : CGRect(x: canvasSize.width - 154, y: 4, width: 150, height: 52)
+            ? CGRect(x: 4, y: 4, width: 165, height: 52)
+            : CGRect(x: canvasSize.width - 169, y: 4, width: 165, height: 52)
         barPanel.contentView = hostingView
 
         NotificationCenter.default.addObserver(
@@ -114,7 +113,6 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard swiftUIRect.width > 10, swiftUIRect.height > 10 else { return }
         latestCapsuleFrameInCanvas = swiftUIRect
 
-        // Convert SwiftUI top-left coordinates to AppKit bottom-left coordinates
         let appKitY = canvasSize.height - swiftUIRect.maxY
         let cushion: CGFloat = 1
         let rect = CGRect(
@@ -126,7 +124,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hostingView.activeHitRect = rect
     }
 
-    // MARK: - Precision 60Hz Directional Hover Intent Sampler (Active Only While Expanded)
+    // MARK: - Precision 60Hz Directional Hover Intent Sampler
 
     private func setupDirectionalHoverHooks() {
         uiState.onExpandedStateChanged = { [weak self] expanded in
@@ -197,7 +195,6 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = CACurrentMediaTime()
         let pos = NSEvent.mouseLocation
         recentMouseSamples.append((pos, now))
-        // Keep only the last ~55ms of samples for crisp, zero-stale directional velocity
         recentMouseSamples.removeAll { now - $0.time > 0.055 }
 
         let refPos = recentMouseSamples.first?.pos ?? pos
@@ -212,16 +209,12 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             height: latestCapsuleFrameInCanvas.height
         )
 
-        // 1. Strictly inside the visible capsule border: keep expanded
         if capsuleRect.contains(pos) {
             outsideSinceTime = nil
             uiState.cancelPendingCollapse()
             return
         }
 
-        // 2. Outside the visible capsule border:
-        //    Only keep alive briefly if user is clearly sweeping in the expand direction
-        //    within a tight vertical band (<= 8pt) and within the horizontal span of the bar.
         if outsideSinceTime == nil {
             outsideSinceTime = now
         }
@@ -231,8 +224,6 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let isHorizontalIntent: Bool
 
         if store.expandDirection == .right {
-            // While still on frame 1 of expanding (<260pt), allow fast rightward flicks into the tray zone;
-            // once expanded, lock strictly to the visual right edge (+4pt).
             let effectiveMaxX = capsuleRect.width < 260
                 ? max(capsuleRect.maxX + 4, barPanel.frame.minX + canvasSize.width - 12)
                 : capsuleRect.maxX + 4
@@ -249,10 +240,8 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if isHorizontalIntent && elapsedOutside < 0.22 {
-            // User is sweeping rightward toward commands -> hold open while sweeping
             uiState.cancelPendingCollapse()
         } else {
-            // Left / Up / Down / Past far end / Stopped outside -> close almost immediately!
             uiState.scheduleCollapse(after: 0.025)
         }
     }
@@ -276,16 +265,16 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        tracker.onAntigravityFrameUpdated = { [weak self] frame in
+        tracker.onTargetFrameUpdated = { [weak self] frame, bundleId in
             guard let self else { return }
             self.lastAnchorFrame = frame
-            if self.store.followAntigravityWindow {
-                self.repositionBar(for: frame)
+            if self.store.followActiveWindow {
+                self.repositionBar(for: frame, bundleId: bundleId)
             }
         }
     }
 
-    // MARK: - Positioning (Anchored to Antigravity Window Corner)
+    // MARK: - Per-App Window Positioning
 
     private func defaultScreenPosition() -> CGRect {
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -299,18 +288,17 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return CGRect(x: x, y: y, width: canvasSize.width, height: canvasSize.height)
     }
 
-    private func repositionBar(for anchorFrame: CGRect?) {
+    private func repositionBar(for anchorFrame: CGRect?, bundleId: String) {
         guard let anchor = anchorFrame else { return }
+        let offset = store.badgeOffset(for: bundleId)
 
         let rawX: CGFloat
         if store.expandDirection == .left {
-            // Badge right edge aligns to Antigravity's right edge + offset.x
-            rawX = anchor.maxX + store.badgeOffset.x - canvasSize.width
+            rawX = anchor.maxX + offset.x - canvasSize.width
         } else {
-            // Badge left edge aligns to Antigravity's left edge + offset.x
-            rawX = anchor.minX + store.badgeOffset.x
+            rawX = anchor.minX + offset.x
         }
-        let rawY = anchor.minY + store.badgeOffset.y
+        let rawY = anchor.minY + offset.y
 
         let clamped = clampVisibleBadgeToScreen(
             CGRect(x: rawX, y: rawY, width: canvasSize.width, height: canvasSize.height),
@@ -328,9 +316,8 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         var r = panelRect
-        let badgeVisualWidth: CGFloat = 130
+        let badgeVisualWidth: CGFloat = 155
         if store.expandDirection == .left {
-            // Keep the right-side collapsed badge comfortably inside the visible screen
             let minX = screen.minX - (canvasSize.width - badgeVisualWidth)
             let maxX = screen.maxX - canvasSize.width + 6
             r.origin.x = max(minX, min(r.origin.x, maxX))
@@ -345,7 +332,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleBarDidMove(_ notification: Notification) {
         guard !isProgrammaticMove else { return }
-        guard let anchor = lastAnchorFrame ?? tracker.currentAntigravityWindowFrame() else { return }
+        guard let anchor = lastAnchorFrame ?? tracker.currentTargetWindowFrame() else { return }
         let frame = barPanel.frame
         let dx: CGFloat
         if store.expandDirection == .left {
@@ -354,7 +341,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             dx = frame.minX - anchor.minX
         }
         let dy = frame.minY - anchor.minY
-        store.badgeOffset = CGPoint(x: dx, y: dy)
+        store.saveBadgeOffset(CGPoint(x: dx, y: dy), for: store.activeAppBundleId)
     }
 
     // MARK: - Actions
@@ -369,7 +356,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             autoSend: shouldSend,
             ensureTargetAppActive: { [weak self] in
                 guard let self else { return false }
-                return wasPickerOpen ? self.tracker.activateAntigravityIfNeeded() : false
+                return wasPickerOpen ? self.tracker.activateTargetAppIfNeeded() : false
             },
             completion: { [weak self] ok, msg in
                 self?.store.showToast(msg, isWarning: !ok)
@@ -414,7 +401,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: - Searchable Command Picker & Resting Customizer
+    // MARK: - Searchable Command Picker
 
     private func toggleCommandPicker() {
         if let picker = pickerPanel, picker.isVisible {
@@ -422,8 +409,8 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let pickerWidth: CGFloat = 460
-        let pickerHeight: CGFloat = 420
+        let pickerWidth: CGFloat = 480
+        let pickerHeight: CGFloat = 430
         let barFrame = barPanel.frame
 
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(barFrame) })?.visibleFrame
@@ -436,7 +423,6 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var x = store.expandDirection == .left ? (capsuleScreenMaxX - pickerWidth) : capsuleScreenMinX
         x = max(screen.minX + 12, min(x, screen.maxX - pickerWidth - 12))
 
-        // Open neatly above the capsule
         var y = barFrame.minY + 54
         if y + pickerHeight > screen.maxY - 12 {
             y = max(screen.minY + 12, barFrame.minY - pickerHeight - 4)
@@ -482,8 +468,8 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupStatusBarMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "command.square.fill", accessibilityDescription: "AGY Command Bar")
-            button.toolTip = "AGY Command Bar — Antigravity 极简悬浮角标"
+            button.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "AgentBar")
+            button.toolTip = "AgentBar — 全能 AI 智能体悬浮快捷角标"
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -499,7 +485,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
 
         let versionHeader = NSMenuItem(
-            title: "AGY Command Bar v\(updater.currentVersion)",
+            title: "AgentBar v\(updater.currentVersion) · 当前：\(store.activeAppName)",
             action: nil,
             keyEquivalent: ""
         )
@@ -544,6 +530,58 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
+        // Visibility Mode Submenu
+        let visSubmenu = NSMenu()
+        let alwaysOnItem = NSMenuItem(title: "所有窗口全局常驻（含所有智能体与浏览器）", action: #selector(menuSetVisibilityAlwaysOn), keyEquivalent: "")
+        alwaysOnItem.state = store.visibilityMode == .alwaysOn ? .on : .off
+        alwaysOnItem.target = self
+        visSubmenu.addItem(alwaysOnItem)
+
+        let aiOnlyItem = NSMenuItem(title: "仅在 AI 智能体 / 开发应用前台显示", action: #selector(menuSetVisibilityAIOnly), keyEquivalent: "")
+        aiOnlyItem.state = store.visibilityMode == .aiAndDevApps ? .on : .off
+        aiOnlyItem.target = self
+        visSubmenu.addItem(aiOnlyItem)
+
+        if store.activeAppBundleId != "default" {
+            visSubmenu.addItem(.separator())
+            let isWhitelisted = store.whitelistedBundleIds.contains(store.activeAppBundleId)
+            let whitelistItem = NSMenuItem(
+                title: isWhitelisted ? "将「\(store.activeAppName)」移出白名单" : "将「\(store.activeAppName)」加入白名单",
+                action: #selector(menuToggleCurrentAppWhitelist),
+                keyEquivalent: ""
+            )
+            whitelistItem.target = self
+            visSubmenu.addItem(whitelistItem)
+        }
+
+        let visParent = NSMenuItem(title: "显示范围", action: nil, keyEquivalent: "")
+        visParent.submenu = visSubmenu
+        menu.addItem(visParent)
+
+        // Agent Command Profile Submenu
+        let profileSubmenu = NSMenu()
+        for profile in AgentProfile.allCases {
+            let item = NSMenuItem(
+                title: profile == .auto ? "\(profile.displayName)（当前：\(store.detectedProfile.displayName)）" : profile.displayName,
+                action: #selector(menuSelectProfile(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = profile.rawValue
+            item.state = store.preferredProfile == profile ? .on : .off
+            item.target = self
+            profileSubmenu.addItem(item)
+        }
+        if store.customPinnedIds != nil {
+            profileSubmenu.addItem(.separator())
+            let resetPins = NSMenuItem(title: "恢复按当前智能体自动匹配命令栏", action: #selector(menuResetAutoPins), keyEquivalent: "")
+            resetPins.target = self
+            profileSubmenu.addItem(resetPins)
+        }
+        let profileParent = NSMenuItem(title: "快捷命令方案", action: nil, keyEquivalent: "")
+        profileParent.submenu = profileSubmenu
+        menu.addItem(profileParent)
+
+        // Expand Direction Submenu
         let dirSubmenu = NSMenu()
         let rightItem = NSMenuItem(title: "靠左角标 → 向右弹开（默认）", action: #selector(menuSetExpandRight), keyEquivalent: "")
         rightItem.state = store.expandDirection == .right ? .on : .off
@@ -559,26 +597,17 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dirParent.submenu = dirSubmenu
         menu.addItem(dirParent)
 
-        let onlyAGY = NSMenuItem(
-            title: "仅在 Antigravity 前台显示",
-            action: #selector(menuToggleOnlyAGY),
-            keyEquivalent: ""
-        )
-        onlyAGY.state = store.onlyShowForAntigravity ? .on : .off
-        onlyAGY.target = self
-        menu.addItem(onlyAGY)
-
         let followWin = NSMenuItem(
-            title: "自动跟随 Antigravity 窗口移动",
+            title: "自动跟随当前窗口移动",
             action: #selector(menuToggleFollow),
             keyEquivalent: ""
         )
-        followWin.state = store.followAntigravityWindow ? .on : .off
+        followWin.state = store.followActiveWindow ? .on : .off
         followWin.target = self
         menu.addItem(followWin)
 
         let resetPos = NSMenuItem(
-            title: "重置角标位置",
+            title: "重置「\(store.activeAppName)」角标位置",
             action: #selector(menuResetPosition),
             keyEquivalent: ""
         )
@@ -588,7 +617,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let rescan = NSMenuItem(
-            title: "重新扫描本地 Skills 命令",
+            title: "重新扫描全部本地 Skills（Antigravity / Codex / Claude / Cursor）",
             action: #selector(menuRescanSkills),
             keyEquivalent: "r"
         )
@@ -651,7 +680,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出 AGY Command Bar", action: #selector(menuQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 AgentBar", action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }
@@ -706,34 +735,57 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleCommandPicker()
     }
 
+    @objc private func menuSetVisibilityAlwaysOn() {
+        store.visibilityMode = .alwaysOn
+        tracker.evaluateActiveApp(NSWorkspace.shared.frontmostApplication)
+        store.showToast("已切换：所有窗口全局常驻")
+    }
+
+    @objc private func menuSetVisibilityAIOnly() {
+        store.visibilityMode = .aiAndDevApps
+        tracker.evaluateActiveApp(NSWorkspace.shared.frontmostApplication)
+        store.showToast("已切换：仅在 AI 与开发应用显示")
+    }
+
+    @objc private func menuToggleCurrentAppWhitelist() {
+        store.toggleWhitelist(bundleId: store.activeAppBundleId, appName: store.activeAppName)
+        tracker.evaluateActiveApp(NSWorkspace.shared.frontmostApplication)
+    }
+
+    @objc private func menuSelectProfile(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let profile = AgentProfile(rawValue: raw) {
+            store.preferredProfile = profile
+            store.showToast("命令方案：\(profile.displayName)")
+        }
+    }
+
+    @objc private func menuResetAutoPins() {
+        store.resetPinnedToAutoProfile()
+    }
+
     @objc private func menuSetExpandLeft() {
         store.expandDirection = .left
-        store.resetBadgeOffset()
-        repositionBar(for: tracker.currentAntigravityWindowFrame())
+        store.resetBadgeOffset(for: store.activeAppBundleId)
+        repositionBar(for: tracker.currentTargetWindowFrame(), bundleId: store.activeAppBundleId)
     }
 
     @objc private func menuSetExpandRight() {
         store.expandDirection = .right
-        store.resetBadgeOffset()
-        repositionBar(for: tracker.currentAntigravityWindowFrame())
-    }
-
-    @objc private func menuToggleOnlyAGY() {
-        store.onlyShowForAntigravity.toggle()
-        tracker.evaluateActiveApp(NSWorkspace.shared.frontmostApplication)
+        store.resetBadgeOffset(for: store.activeAppBundleId)
+        repositionBar(for: tracker.currentTargetWindowFrame(), bundleId: store.activeAppBundleId)
     }
 
     @objc private func menuToggleFollow() {
-        store.followAntigravityWindow.toggle()
-        if store.followAntigravityWindow {
-            repositionBar(for: tracker.currentAntigravityWindowFrame())
+        store.followActiveWindow.toggle()
+        if store.followActiveWindow {
+            repositionBar(for: tracker.currentTargetWindowFrame(), bundleId: store.activeAppBundleId)
         }
     }
 
     @objc private func menuResetPosition() {
-        store.resetBadgeOffset()
-        if let frame = tracker.currentAntigravityWindowFrame() {
-            repositionBar(for: frame)
+        store.resetBadgeOffset(for: store.activeAppBundleId)
+        if let frame = tracker.currentTargetWindowFrame() {
+            repositionBar(for: frame, bundleId: store.activeAppBundleId)
         } else {
             isProgrammaticMove = true
             barPanel.setFrame(defaultScreenPosition(), display: true)
@@ -743,12 +795,12 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuRescanSkills() {
         store.refreshSkills()
-        store.showToast("已重新扫描本地 Skills（共 \(store.allCommands.count) 项）")
+        store.showToast("已重新扫描全部本地 Skills（共 \(store.allCommands.count) 项）")
     }
 
     @objc private func menuOpenConfigDir() {
         let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/agy-command-bar", isDirectory: true)
+            .appendingPathComponent(".config/agent-bar", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
     }
@@ -759,7 +811,7 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuResetPermissionCacheAndRelaunch() {
-        let bundleId = Bundle.main.bundleIdentifier ?? "com.local.agy-command-bar"
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.local.agent-bar"
         let appPath = Bundle.main.bundlePath
         let pid = ProcessInfo.processInfo.processIdentifier
 

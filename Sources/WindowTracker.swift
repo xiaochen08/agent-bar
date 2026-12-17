@@ -2,15 +2,28 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+/// Universal active-window tracker supporting Antigravity, Codex, Claude, ChatGPT, Cursor,
+/// OpenCode, MiniMax Code, DeepSeek, Gemini, Doubao, IDEs, Terminals, Browsers, and any macOS app.
 @MainActor
 final class WindowTracker {
-    var onAntigravityFrameUpdated: ((CGRect?) -> Void)?
+    var onTargetFrameUpdated: ((CGRect?, String) -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
 
     private var timer: Timer?
     private var lastReportedFrame: CGRect?
+    private var lastReportedBundleId: String?
     private weak var store: CommandStore?
-    private(set) var isAntigravityActive: Bool = false
+
+    private(set) var lastExternalApp: NSRunningApplication?
+
+    /// Built-in recognized AI Agent apps, coding IDEs, and terminals (used when VisibilityMode == .aiAndDevApps)
+    private static let knownAIAndDevKeywords: [String] = [
+        "antigravity", "codex", "claude", "chatgpt", "openai", "cursor", "windsurf",
+        "opencode", "minimax", "deepseek", "gemini", "doubao", "豆包", "trae", "kiro",
+        "kimi", "yuanbao", "元宝", "qwen", "tongyi", "poe", "perplexity", "zed",
+        "vscode", "visual studio code", "vscodium", "xcode",
+        "terminal", "iterm", "warp", "ghostty", "alacritty", "wezterm", "kitty", "hyper"
+    ]
 
     init(store: CommandStore) {
         self.store = store
@@ -32,40 +45,64 @@ final class WindowTracker {
         }
     }
 
-    func isAntigravityApp(_ app: NSRunningApplication?) -> Bool {
+    func isSelfApp(_ app: NSRunningApplication?) -> Bool {
         guard let app else { return false }
-        if let bid = app.bundleIdentifier?.lowercased(), bid.contains("antigravity") {
-            return true
-        }
-        if let name = app.localizedName?.lowercased(), name.contains("antigravity") {
-            return true
-        }
-        return false
+        return app.bundleIdentifier == Bundle.main.bundleIdentifier
     }
 
-    func runningAntigravityApp() -> NSRunningApplication? {
-        if let front = NSWorkspace.shared.frontmostApplication, isAntigravityApp(front) {
-            return front
+    func isRecognizedAIOrDevApp(_ app: NSRunningApplication?) -> Bool {
+        guard let app else { return false }
+        if let bid = app.bundleIdentifier, store?.whitelistedBundleIds.contains(bid) == true {
+            return true
         }
-        return NSWorkspace.shared.runningApplications.first { isAntigravityApp($0) }
+        let bidLower = (app.bundleIdentifier ?? "").lowercased()
+        let nameLower = (app.localizedName ?? "").lowercased()
+        return Self.knownAIAndDevKeywords.contains { kw in
+            bidLower.contains(kw) || nameLower.contains(kw)
+        }
     }
 
-    /// Activates Antigravity if it isn't currently frontmost (used when returning from our searchable picker panel).
+    func detectProfile(for app: NSRunningApplication?) -> AgentProfile {
+        guard let app else { return .universal }
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        let name = (app.localizedName ?? "").lowercased()
+
+        if bid.contains("antigravity") || name.contains("antigravity") {
+            return .antigravity
+        }
+        if bid.contains("codex") || name.contains("codex") {
+            return .codex
+        }
+        if bid.contains("claude") || name.contains("claude") {
+            return .claude
+        }
+        return .universal
+    }
+
+    /// Re-activates the last external target app (used when returning focus after picking a command in the search panel).
     @discardableResult
-    func activateAntigravityIfNeeded() -> Bool {
-        if let front = NSWorkspace.shared.frontmostApplication, isAntigravityApp(front) {
+    func activateTargetAppIfNeeded() -> Bool {
+        if let front = NSWorkspace.shared.frontmostApplication, !isSelfApp(front) {
             return false
         }
-        if let app = runningAntigravityApp() {
+        if let app = lastExternalApp, !app.isTerminated {
             app.activate(options: [])
             return true
         }
         return false
     }
 
-    /// Returns Antigravity's focused window frame in AppKit screen coordinates (origin bottom-left).
-    func currentAntigravityWindowFrame() -> CGRect? {
-        guard AXIsProcessTrusted(), let app = runningAntigravityApp() else { return nil }
+    /// Returns the focused window frame of the current target app in AppKit screen coordinates (origin bottom-left).
+    func currentTargetWindowFrame() -> CGRect? {
+        guard AXIsProcessTrusted() else { return nil }
+        let targetApp: NSRunningApplication?
+        if let front = NSWorkspace.shared.frontmostApplication, !isSelfApp(front) {
+            targetApp = front
+        } else {
+            targetApp = lastExternalApp
+        }
+        guard let app = targetApp, !app.isTerminated else { return nil }
+
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
 
         var windowRef: CFTypeRef?
@@ -97,7 +134,7 @@ final class WindowTracker {
         var axSize = CGSize.zero
         guard AXValueGetValue(posVal as! AXValue, .cgPoint, &axPos),
               AXValueGetValue(sizeVal as! AXValue, .cgSize, &axSize),
-              axSize.width > 100, axSize.height > 100 else {
+              axSize.width > 120, axSize.height > 120 else {
             return nil
         }
 
@@ -124,22 +161,33 @@ final class WindowTracker {
     }
 
     func evaluateActiveApp(_ app: NSRunningApplication?) {
-        let isSelf = (app?.bundleIdentifier == Bundle.main.bundleIdentifier)
-        let isAGY = isAntigravityApp(app)
-        if isAGY {
-            isAntigravityActive = true
-        } else if !isSelf {
-            isAntigravityActive = false
+        let isSelf = isSelfApp(app)
+        if !isSelf, let app {
+            lastExternalApp = app
+            let bid = app.bundleIdentifier ?? app.localizedName ?? "default"
+            store?.activeAppBundleId = bid
+            store?.activeAppName = app.localizedName ?? bid
+            store?.detectedProfile = detectProfile(for: app)
         }
 
-        let onlyForAGY = store?.onlyShowForAntigravity ?? true
-        let shouldShow = !onlyForAGY || isAGY || isSelf
+        let activeTarget = isSelf ? lastExternalApp : app
+        let mode = store?.visibilityMode ?? .alwaysOn
+        let shouldShow: Bool
+        switch mode {
+        case .alwaysOn:
+            shouldShow = true
+        case .aiAndDevApps:
+            shouldShow = isSelf || isRecognizedAIOrDevApp(activeTarget)
+        }
+
         onVisibilityChanged?(shouldShow)
 
         if shouldShow {
-            let frame = currentAntigravityWindowFrame()
+            let bundleId = store?.activeAppBundleId ?? "default"
+            let frame = currentTargetWindowFrame()
             lastReportedFrame = frame
-            onAntigravityFrameUpdated?(frame)
+            lastReportedBundleId = bundleId
+            onTargetFrameUpdated?(frame, bundleId)
         }
     }
 
@@ -155,17 +203,23 @@ final class WindowTracker {
             }
         }
 
-        // Skip repositioning while mouse is dragging
         guard NSEvent.pressedMouseButtons == 0 else { return }
+        guard store.followActiveWindow else { return }
 
-        let onlyForAGY = store.onlyShowForAntigravity
-        let shouldTrack = !onlyForAGY || isAntigravityActive
-        guard shouldTrack, store.followAntigravityWindow else { return }
+        let activeTarget = isSelfApp(NSWorkspace.shared.frontmostApplication)
+            ? lastExternalApp
+            : NSWorkspace.shared.frontmostApplication
 
-        let frame = currentAntigravityWindowFrame()
-        if frame != lastReportedFrame {
+        if store.visibilityMode == .aiAndDevApps && !isRecognizedAIOrDevApp(activeTarget) {
+            return
+        }
+
+        let bundleId = store.activeAppBundleId
+        let frame = currentTargetWindowFrame()
+        if frame != lastReportedFrame || bundleId != lastReportedBundleId {
             lastReportedFrame = frame
-            onAntigravityFrameUpdated?(frame)
+            lastReportedBundleId = bundleId
+            onTargetFrameUpdated?(frame, bundleId)
         }
     }
 }

@@ -5,25 +5,25 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
-    <string>AGYCommandBar</string>
+    <string>AgentBar</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.local.agy-command-bar</string>
+    <string>com.local.agent-bar</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>AGY Command Bar</string>
+    <string>AgentBar</string>
     <key>CFBundleDisplayName</key>
-    <string>AGY Command Bar</string>
+    <string>AgentBar</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.6</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>7</string>
+    <string>10</string>
     <key>GitHubRepo</key>
-    <string>xiaochen08/agy-command-bar</string>
+    <string>xiaochen08/agent-bar</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

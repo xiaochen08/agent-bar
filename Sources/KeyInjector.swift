@@ -1,0 +1,210 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import Foundation
+
+@MainActor
+enum KeyInjector {
+    static func isAccessibilityTrusted() -> Bool {
+        AXIsProcessTrusted()
+    }
+
+    static func requestAccessibilityPermission() {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let options = [key: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Snapshot and restore NSPasteboard string/items so inserting a command doesn't destroy the user's clipboard.
+    private struct PasteboardSnapshot {
+        let items: [[NSPasteboard.PasteboardType: Data]]
+
+        static func capture(from pb: NSPasteboard) -> PasteboardSnapshot {
+            var captured: [[NSPasteboard.PasteboardType: Data]] = []
+            for item in pb.pasteboardItems ?? [] {
+                var dict: [NSPasteboard.PasteboardType: Data] = [:]
+                for type in item.types {
+                    if let data = item.data(forType: type) {
+                        dict[type] = data
+                    }
+                }
+                if !dict.isEmpty {
+                    captured.append(dict)
+                }
+            }
+            return PasteboardSnapshot(items: captured)
+        }
+
+        func restore(to pb: NSPasteboard) {
+            pb.clearContents()
+            guard !items.isEmpty else { return }
+            let restoredItems: [NSPasteboardItem] = items.map { dict in
+                let item = NSPasteboardItem()
+                for (type, data) in dict {
+                    item.setData(data, forType: type)
+                }
+                return item
+            }
+            pb.writeObjects(restoredItems)
+        }
+    }
+
+    /// Inserts a slash command into the currently focused Antigravity input box using clipboard paste
+    /// (immune to Chinese IME conversion) and restores the previous clipboard afterwards.
+    static func insertCommand(
+        _ command: String,
+        autoSend: Bool,
+        ensureTargetAppActive: (() -> Bool)? = nil,
+        completion: ((Bool, String) -> Void)? = nil
+    ) {
+        guard isAccessibilityTrusted() else {
+            requestAccessibilityPermission()
+            completion?(false, "请先在系统设置中授予辅助功能权限")
+            return
+        }
+
+        let switchedApp = ensureTargetAppActive?() ?? false
+        let initialDelay: TimeInterval = switchedApp ? 0.12 : 0.02
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + initialDelay) {
+            let pb = NSPasteboard.general
+            let snapshot = PasteboardSnapshot.capture(from: pb)
+
+            let textToInsert = autoSend ? command : (command.hasSuffix(" ") ? command : command + " ")
+            pb.clearContents()
+            pb.setString(textToInsert, forType: .string)
+            let tempChangeCount = pb.changeCount
+
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+
+            if autoSend {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                    postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
+                }
+            }
+
+            let restoreDelay: TimeInterval = autoSend ? 0.32 : 0.22
+            DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
+                if pb.changeCount == tempChangeCount {
+                    snapshot.restore(to: pb)
+                }
+                completion?(true, autoSend ? "已发送 \(command)" : "已填入 \(command)")
+            }
+        }
+    }
+
+    /// Selects all text in the currently focused chat box and copies it to the system clipboard.
+    static func copyInputBoxContent(
+        selectAllFirst: Bool = true,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        guard isAccessibilityTrusted() else {
+            requestAccessibilityPermission()
+            completion(false, "请先授予辅助功能权限")
+            return
+        }
+
+        let pb = NSPasteboard.general
+        let beforeCount = pb.changeCount
+
+        if selectAllFirst {
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
+        }
+
+        let copyDelay: TimeInterval = selectAllFirst ? 0.05 : 0.01
+        DispatchQueue.main.asyncAfter(deadline: .now() + copyDelay) {
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
+
+            if selectAllFirst {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                    // Deselect cleanly to end of text so typing won't overwrite the draft
+                    postKeyCombo(keyCode: CGKeyCode(kVK_RightArrow), flags: [])
+                }
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                if pb.changeCount != beforeCount, let text = pb.string(forType: .string), !text.isEmpty {
+                    completion(true, "已复制 \(text.count) 字")
+                } else {
+                    completion(false, "输入框为空或未聚焦")
+                }
+            }
+        }
+    }
+
+    /// Cuts all content from the currently focused chat box.
+    static func cutInputBoxContent(completion: @escaping (Bool, String) -> Void) {
+        guard isAccessibilityTrusted() else {
+            requestAccessibilityPermission()
+            completion(false, "请先授予辅助功能权限")
+            return
+        }
+        let pb = NSPasteboard.general
+        let beforeCount = pb.changeCount
+
+        postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_X), flags: .maskCommand)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                if pb.changeCount != beforeCount, let text = pb.string(forType: .string), !text.isEmpty {
+                    completion(true, "已剪切 \(text.count) 字")
+                } else {
+                    completion(false, "输入框为空或未聚焦")
+                }
+            }
+        }
+    }
+
+    /// Clears all content in the currently focused chat box.
+    static func clearInputBoxContent(completion: @escaping (Bool, String) -> Void) {
+        guard isAccessibilityTrusted() else {
+            requestAccessibilityPermission()
+            completion(false, "请先授予辅助功能权限")
+            return
+        }
+        postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            postKeyCombo(keyCode: CGKeyCode(kVK_Delete), flags: [])
+            completion(true, "已清空输入框")
+        }
+    }
+
+    /// Pastes the current system clipboard into the currently focused chat box.
+    static func pasteIntoInputBox(completion: @escaping (Bool, String) -> Void) {
+        guard isAccessibilityTrusted() else {
+            requestAccessibilityPermission()
+            completion(false, "请先授予辅助功能权限")
+            return
+        }
+
+        let pb = NSPasteboard.general
+        let hasContent = (pb.pasteboardItems?.isEmpty == false)
+        guard hasContent else {
+            completion(false, "剪贴板为空")
+            return
+        }
+
+        postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+        if let str = pb.string(forType: .string), !str.isEmpty {
+            completion(true, "已粘贴 \(str.count) 字")
+        } else {
+            completion(true, "已粘贴剪贴板内容")
+        }
+    }
+
+    private static func postKeyCombo(keyCode: CGKeyCode, flags: CGEventFlags) {
+        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            return
+        }
+        keyDown.flags = flags
+        keyUp.flags = flags
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+    }
+}

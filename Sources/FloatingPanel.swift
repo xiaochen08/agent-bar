@@ -1,0 +1,1329 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Click-Through + First-Mouse Hosting View
+
+final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
+    /// Active interactive rect in AppKit bottom-left view coordinates.
+    /// Pixels outside this rect pass straight through to Antigravity underneath.
+    var activeHitRect: CGRect = .zero
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard activeHitRect.contains(point) else {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+}
+
+// MARK: - Non-Activating Transparent Floating Panel
+
+final class NonActivatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        isFloatingPanel = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        hidesOnDeactivate = false
+        isMovableByWindowBackground = true
+        acceptsMouseMovedEvents = true
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = false
+        animationBehavior = .none
+    }
+}
+
+// MARK: - Key-Capable Search & Settings Picker Panel
+
+final class CommandPickerPanel: NSPanel {
+    var onDismissRequested: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.titled, .nonactivatingPanel, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        standardWindowButton(.closeButton)?.isHidden = true
+        standardWindowButton(.miniaturizeButton)?.isHidden = true
+        standardWindowButton(.zoomButton)?.isHidden = true
+        isFloatingPanel = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        hidesOnDeactivate = false
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = true
+        isReleasedWhenClosed = false
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onDismissRequested?()
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        onDismissRequested?()
+    }
+}
+
+// MARK: - Custom Vector Gemini Four-Point Sparkle Shape
+
+struct GeminiStarShape: Shape {
+    var concavity: CGFloat = 0.085
+
+    var animatableData: CGFloat {
+        get { concavity }
+        set { concavity = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let cx = rect.midX
+        let cy = rect.midY
+        let rx = rect.width / 2
+        let ry = rect.height / 2
+        let k = concavity
+
+        var path = Path()
+        path.move(to: CGPoint(x: cx, y: cy - ry))
+        path.addCurve(
+            to: CGPoint(x: cx + rx, y: cy),
+            control1: CGPoint(x: cx + rx * k, y: cy - ry * k),
+            control2: CGPoint(x: cx + rx * k, y: cy - ry * k)
+        )
+        path.addCurve(
+            to: CGPoint(x: cx, y: cy + ry),
+            control1: CGPoint(x: cx + rx * k, y: cy + ry * k),
+            control2: CGPoint(x: cx + rx * k, y: cy + ry * k)
+        )
+        path.addCurve(
+            to: CGPoint(x: cx - rx, y: cy),
+            control1: CGPoint(x: cx - rx * k, y: cy + ry * k),
+            control2: CGPoint(x: cx - rx * k, y: cy + ry * k)
+        )
+        path.addCurve(
+            to: CGPoint(x: cx, y: cy - ry),
+            control1: CGPoint(x: cx - rx * k, y: cy - ry * k),
+            control2: CGPoint(x: cx - rx * k, y: cy - ry * k)
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+// MARK: - Animated Gemini Badge Orb (Open & Close Drawn Motion)
+
+private struct GeminiBadgeOrbView: View {
+    let isExpanded: Bool
+    let isLockedOpen: Bool
+    let isHovered: Bool
+    let needsPermission: Bool
+
+    private var geminiGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.25, green: 0.52, blue: 0.98), // Gemini Blue
+                Color(red: 0.54, green: 0.40, blue: 0.98), // Soft Periwinkle Violet
+                Color(red: 0.20, green: 0.74, blue: 0.96)  // Clean Cyan Accent
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    var body: some View {
+        ZStack {
+            // Flat soft orb backdrop
+            Circle()
+                .fill(
+                    isLockedOpen
+                        ? AnyShapeStyle(geminiGradient)
+                        : AnyShapeStyle(
+                            isExpanded
+                                ? Color(red: 0.35, green: 0.52, blue: 0.98).opacity(0.14)
+                                : Color.primary.opacity(0.06)
+                        )
+                )
+                .frame(width: 34, height: 34)
+
+            // Drawn animated ring: traces 0→1 on expand, retracts 1→0 on close
+            Circle()
+                .trim(from: 0, to: isExpanded ? 1.0 : 0.0)
+                .stroke(
+                    isLockedOpen ? AnyShapeStyle(Color.white.opacity(0.35)) : AnyShapeStyle(geminiGradient),
+                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
+                )
+                .rotationEffect(.degrees(isExpanded ? -90 : -180))
+                .frame(width: 32.5, height: 32.5)
+                .animation(.spring(response: 0.46, dampingFraction: 0.74), value: isExpanded)
+
+            if needsPermission {
+                Image(systemName: "exclamationmark")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(Color.orange)
+            } else {
+                ZStack {
+                    // Secondary mini sparkle (top-right) blooms out on open, tucks in on close
+                    GeminiStarShape(concavity: 0.12)
+                        .fill(isLockedOpen ? AnyShapeStyle(Color.white.opacity(0.9)) : AnyShapeStyle(geminiGradient))
+                        .frame(width: 6.5, height: 6.5)
+                        .offset(
+                            x: isExpanded ? 8.5 : 0,
+                            y: isExpanded ? -8.5 : 0
+                        )
+                        .scaleEffect(isExpanded ? 1.0 : 0.01)
+                        .opacity(isExpanded ? 0.95 : 0)
+                        .rotationEffect(.degrees(isExpanded ? 45 : -45))
+                        .animation(.spring(response: 0.44, dampingFraction: 0.64), value: isExpanded)
+
+                    // Tertiary tiny sparkle (bottom-left) blooms out on open, tucks in on close
+                    GeminiStarShape(concavity: 0.12)
+                        .fill(isLockedOpen ? AnyShapeStyle(Color.white.opacity(0.75)) : AnyShapeStyle(geminiGradient))
+                        .frame(width: 4.5, height: 4.5)
+                        .offset(
+                            x: isExpanded ? -8.0 : 0,
+                            y: isExpanded ? 7.5 : 0
+                        )
+                        .scaleEffect(isExpanded ? 1.0 : 0.01)
+                        .opacity(isExpanded ? 0.85 : 0)
+                        .rotationEffect(.degrees(isExpanded ? -45 : 45))
+                        .animation(.spring(response: 0.48, dampingFraction: 0.66), value: isExpanded)
+
+                    // Primary Gemini 4-point star: rotates +90° & morphs concavity slightly on open, counter-rotates on close
+                    GeminiStarShape(concavity: isExpanded ? 0.065 : 0.105)
+                        .fill(isLockedOpen ? AnyShapeStyle(Color.white) : AnyShapeStyle(geminiGradient))
+                        .frame(width: 19, height: 19)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .scaleEffect(isExpanded ? 0.94 : (isHovered ? 1.08 : 1.0))
+                        .animation(.spring(response: 0.44, dampingFraction: 0.66), value: isExpanded)
+                        .animation(.spring(response: 0.28, dampingFraction: 0.68), value: isHovered)
+                }
+            }
+        }
+        .frame(width: 34, height: 34)
+        .scaleEffect(isHovered ? 1.05 : 1.0)
+        .animation(.spring(response: 0.28, dampingFraction: 0.66), value: isHovered)
+    }
+}
+
+// MARK: - Shared Expansion Controller (Directional Hover Intent)
+
+@MainActor
+final class BadgeUIState: ObservableObject {
+    @Published var isExpanded: Bool = false
+    @Published var isLockedOpen: Bool = false
+    @Published var isPickerOpen: Bool = false
+    @Published var isContextMenuOpen: Bool = false
+
+    /// Called by BadgeUIState whenever expansion state changes so AppDelegate can attach/detach
+    /// the lightweight directional mouse-intent monitor.
+    var onExpandedStateChanged: ((Bool) -> Void)?
+
+    private var collapseWorkItem: DispatchWorkItem?
+    private var scheduledCollapseFireTime: Date?
+
+    func expandFromHover() {
+        cancelPendingCollapse()
+        if !isExpanded {
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.72, blendDuration: 0.06)) {
+                isExpanded = true
+            }
+            onExpandedStateChanged?(true)
+        }
+    }
+
+    func cancelPendingCollapse() {
+        collapseWorkItem?.cancel()
+        collapseWorkItem = nil
+        scheduledCollapseFireTime = nil
+    }
+
+    /// Schedules collapse after `delay`. If a slower collapse is already pending and a faster one is requested
+    /// (e.g. user stopped moving right and moved up/left), the faster delay immediately overrides it.
+    func scheduleCollapse(after delay: TimeInterval, allowShorterOverride: Bool = true) {
+        guard isExpanded, !isLockedOpen, !isPickerOpen, !isContextMenuOpen else { return }
+
+        let targetFireTime = Date().addingTimeInterval(delay)
+        if !allowShorterOverride, let existing = scheduledCollapseFireTime, existing <= targetFireTime {
+            return
+        }
+        if allowShorterOverride, let existing = scheduledCollapseFireTime, existing <= targetFireTime {
+            return
+        }
+
+        collapseWorkItem?.cancel()
+        scheduledCollapseFireTime = targetFireTime
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.collapseWorkItem = nil
+            self.scheduledCollapseFireTime = nil
+            guard NSEvent.pressedMouseButtons == 0,
+                  !self.isLockedOpen,
+                  !self.isPickerOpen,
+                  !self.isContextMenuOpen else { return }
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06)) {
+                self.isExpanded = false
+            }
+            self.onExpandedStateChanged?(false)
+        }
+        collapseWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Keeps expanded while user actively slides toward commands, refreshing a short idle fallback.
+    func keepAliveForDirectionalIntent(idleFallback: TimeInterval = 0.28) {
+        guard isExpanded, !isLockedOpen, !isPickerOpen, !isContextMenuOpen else { return }
+        collapseWorkItem?.cancel()
+        scheduledCollapseFireTime = Date().addingTimeInterval(idleFallback)
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.collapseWorkItem = nil
+            self.scheduledCollapseFireTime = nil
+            guard NSEvent.pressedMouseButtons == 0,
+                  !self.isLockedOpen,
+                  !self.isPickerOpen,
+                  !self.isContextMenuOpen else { return }
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06)) {
+                self.isExpanded = false
+            }
+            self.onExpandedStateChanged?(false)
+        }
+        collapseWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + idleFallback, execute: work)
+    }
+
+    func toggleLock() {
+        cancelPendingCollapse()
+        if isLockedOpen {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06)) {
+                isLockedOpen = false
+                isExpanded = false
+            }
+            onExpandedStateChanged?(false)
+        } else {
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.72, blendDuration: 0.06)) {
+                isLockedOpen = true
+                isExpanded = true
+            }
+            onExpandedStateChanged?(true)
+        }
+    }
+
+    func collapseImmediatelyIfUnlocked() {
+        cancelPendingCollapse()
+        guard !isLockedOpen, !isPickerOpen, !isContextMenuOpen else { return }
+        if isExpanded {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82, blendDuration: 0.05)) {
+                isExpanded = false
+            }
+            onExpandedStateChanged?(false)
+        }
+    }
+}
+
+// MARK: - Hover Hint Model & Capsule Frame PreferenceKey
+
+private struct HoverHint: Equatable {
+    let badge: String?
+    let description: String
+}
+
+private struct CapsuleFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero {
+            value = next
+        }
+    }
+}
+
+// MARK: - Apple Flat Minimalist Collapsible Gemini Badge
+
+struct FloatingBadgeView: View {
+    @ObservedObject var store: CommandStore
+    @ObservedObject var uiState: BadgeUIState
+    let canvasSize: CGSize
+    let onCapsuleFrameChanged: (CGRect) -> Void
+    let onRunCommand: (CommandItem, Bool?) -> Void
+    let onCopyAll: () -> Void
+    let onCopySelection: () -> Void
+    let onCutAll: () -> Void
+    let onClearInput: () -> Void
+    let onPaste: () -> Void
+    let onTogglePicker: () -> Void
+    let onRequestAccessibility: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hoveredId: String? = nil
+    @State private var hoverHint: HoverHint? = nil
+
+    private var expandsLeft: Bool {
+        store.expandDirection == .left
+    }
+
+    private var surfaceColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.125, green: 0.125, blue: 0.135).opacity(0.95)
+            : Color(red: 0.992, green: 0.992, blue: 0.996).opacity(0.96)
+    }
+
+    private var hairlineBorderColor: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.11)
+            : Color.black.opacity(0.085)
+    }
+
+    private var shadowColor: Color {
+        colorScheme == .dark
+            ? Color.black.opacity(0.42)
+            : Color.black.opacity(0.11)
+    }
+
+    private var expandedTrayCommands: [CommandItem] {
+        let restingCmdIds = Set(store.restingSlots.compactMap { slot -> String? in
+            if case .command(let id) = slot { return id }
+            return nil
+        })
+        return store.pinnedCommands.filter { !restingCmdIds.contains($0.id) }
+    }
+
+    var body: some View {
+        ZStack(alignment: expandsLeft ? .bottomTrailing : .bottomLeading) {
+            Color.clear
+
+            VStack(alignment: expandsLeft ? .trailing : .leading, spacing: 7) {
+                // Instant Apple Flat Floating Tooltip OR Action Toast (100% click-through)
+                topFloatingPill
+                    .allowsHitTesting(false)
+
+                // Main Apple Flat Capsule
+                capsuleBody
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: CapsuleFrameKey.self,
+                                value: geo.frame(in: .named("panelCanvas"))
+                            )
+                        }
+                    )
+                    .onHover { hovering in
+                        if hovering {
+                            uiState.expandFromHover()
+                        } else {
+                            withAnimation(.easeOut(duration: 0.10)) {
+                                hoverHint = nil
+                                hoveredId = nil
+                            }
+                        }
+                    }
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+        }
+        .frame(width: canvasSize.width, height: canvasSize.height)
+        .coordinateSpace(name: "panelCanvas")
+        .onPreferenceChange(CapsuleFrameKey.self) { rect in
+            onCapsuleFrameChanged(rect)
+        }
+        .animation(.spring(response: 0.30, dampingFraction: 0.78), value: store.toastMessage)
+        .animation(.spring(response: 0.26, dampingFraction: 0.80), value: hoverHint)
+        .animation(.spring(response: 0.38, dampingFraction: 0.72), value: store.restingSlots)
+    }
+
+    // MARK: - Instant Top Tooltip / Toast Pill
+
+    @ViewBuilder
+    private var topFloatingPill: some View {
+        if let toast = store.toastMessage {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(store.toastIsWarning ? Color.orange : Color.green)
+                    .frame(width: 6, height: 6)
+                Text(toast)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(topPillBackground)
+            .transition(.asymmetric(
+                insertion: .opacity.combined(with: .offset(y: 4)).combined(with: .scale(scale: 0.95)),
+                removal: .opacity
+            ))
+        } else if let hint = hoverHint {
+            HStack(spacing: 6) {
+                if let badge = hint.badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(.system(size: 11, weight: .semibold, design: badge.hasPrefix("/") ? .monospaced : .default))
+                        .foregroundStyle(Color.accentColor)
+                }
+                Text(hint.description)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(.primary.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: 480, alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(topPillBackground)
+            .transition(.asymmetric(
+                insertion: .opacity.combined(with: .offset(y: 4)).combined(with: .scale(scale: 0.96)),
+                removal: .opacity
+            ))
+        }
+    }
+
+    private var topPillBackground: some View {
+        Capsule(style: .continuous)
+            .fill(surfaceColor)
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(hairlineBorderColor, lineWidth: 0.6)
+            )
+            .shadow(color: shadowColor, radius: 8, x: 0, y: 2)
+    }
+
+    // MARK: - Main Collapsible Capsule
+
+    @ViewBuilder
+    private var capsuleBody: some View {
+        HStack(spacing: 0) {
+            if expandsLeft {
+                if uiState.isExpanded {
+                    expandedTrayContent
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .trailing).combined(with: .opacity),
+                                removal: .move(edge: .trailing).combined(with: .opacity)
+                            )
+                        )
+                }
+                restingGroup
+                geminiBadgeButton
+            } else {
+                // Default natural direction: Gemini Orb on the LEFT → springs open to the RIGHT!
+                geminiBadgeButton
+                restingGroup
+                if uiState.isExpanded {
+                    expandedTrayContent
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .leading).combined(with: .opacity),
+                                removal: .move(edge: .leading).combined(with: .opacity)
+                            )
+                        )
+                }
+            }
+        }
+        .padding(.horizontal, 5)
+        .frame(height: 42)
+        .background(surfaceColor)
+        .clipShape(Capsule(style: .continuous))
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(hairlineBorderColor, lineWidth: 0.65)
+        )
+        .shadow(color: shadowColor, radius: uiState.isExpanded ? 15 : 10, x: 0, y: uiState.isExpanded ? 5 : 3)
+        .animation(
+            uiState.isExpanded
+                ? .spring(response: 0.38, dampingFraction: 0.72, blendDuration: 0.06)
+                : .spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06),
+            value: uiState.isExpanded
+        )
+    }
+
+    // MARK: - Gemini Badge Button
+
+    private var geminiBadgeButton: some View {
+        Button {
+            uiState.toggleLock()
+        } label: {
+            GeminiBadgeOrbView(
+                isExpanded: uiState.isExpanded,
+                isLockedOpen: uiState.isLockedOpen,
+                isHovered: hoveredId == "__orb",
+                needsPermission: !store.hasAccessibilityPermission
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredId = hovering ? "__orb" : (hoveredId == "__orb" ? nil : hoveredId)
+            updateHoverHint(
+                hovering: hovering,
+                key: "__orb",
+                hint: HoverHint(
+                    badge: uiState.isLockedOpen ? "已锁定展开" : "快捷角标",
+                    description: uiState.isLockedOpen
+                        ? "单击收回 · 按住空白边缘可自由拖动"
+                        : "悬停自动展开 · 单击锁定常驻 · 边缘可拖动"
+                )
+            )
+        }
+        .padding(.leading, expandsLeft ? 4 : 0)
+        .padding(.trailing, expandsLeft ? 0 : 4)
+    }
+
+    // MARK: - Resting Group (Visible outside badge even when collapsed; user-replaceable)
+
+    @ViewBuilder
+    private var restingGroup: some View {
+        if !store.restingSlots.isEmpty {
+            HStack(spacing: 2) {
+                ForEach(Array(store.restingSlots.enumerated()), id: \.element.id) { index, slot in
+                    restingSlotButton(slot: slot, index: index)
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func restingSlotButton(slot: RestingSlot, index: Int) -> some View {
+        let hoverKey = "rest:\(slot.id)"
+        let isHovered = (hoveredId == hoverKey)
+
+        Button {
+            triggerRestingSlot(slot)
+        } label: {
+            Group {
+                switch slot {
+                case .copyAll:
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.76))
+                        .frame(width: 28, height: 28)
+                case .paste:
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.76))
+                        .frame(width: 28, height: 28)
+                case .cutAll:
+                    Image(systemName: "scissors")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.76))
+                        .frame(width: 28, height: 28)
+                case .clearInput:
+                    Image(systemName: "eraser")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.76))
+                        .frame(width: 28, height: 28)
+                case .modeToggle:
+                    HStack(spacing: 3.5) {
+                        Circle()
+                            .fill(store.autoSend ? Color.orange : Color.accentColor)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(store.autoSend ? "发" : "填")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary.opacity(0.85))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                case .command(let cmdId):
+                    if let cmd = store.command(for: cmdId) {
+                        commandLabelView(cmd, isHovered: isHovered)
+                            .padding(.horizontal, 8)
+                            .frame(height: 28)
+                    } else {
+                        Text(cmdId)
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .frame(height: 28)
+                    }
+                }
+            }
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isHovered ? Color.primary.opacity(0.085) : Color.clear)
+            )
+            .scaleEffect(isHovered ? 1.04 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.70), value: isHovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredId = hovering ? hoverKey : (hoveredId == hoverKey ? nil : hoveredId)
+            if hovering, case .paste = slot {
+                store.refreshClipboardPreview()
+            }
+            updateHoverHint(hovering: hovering, key: hoverKey, hint: hintForRestingSlot(slot))
+        }
+        .contextMenu {
+            if case .copyAll = slot {
+                Button("全选并复制输入框全部内容") { onCopyAll() }
+                Button("仅复制选中文字 (⌘C)") { onCopySelection() }
+                Button("剪切输入框全部内容 (⌘A ⌘X)") { onCutAll() }
+                Button("清空当前输入框 (⌘A ⌫)") { onClearInput() }
+                Divider()
+            }
+            Menu("替换此常驻项为…") {
+                Section("基础操作") {
+                    ForEach(RestingSlot.builtInActionSlots) { candidate in
+                        Button(candidate.builtInTitle ?? "") {
+                            store.replaceRestingSlot(at: index, with: candidate)
+                        }
+                    }
+                }
+                Section("快捷命令") {
+                    ForEach(store.pinnedCommands) { cmd in
+                        Button(cmd.label) {
+                            store.replaceRestingSlot(at: index, with: .command(cmd.id))
+                        }
+                    }
+                }
+            }
+            Button("从角标常驻移出") {
+                store.removeRestingSlot(slot)
+            }
+            Divider()
+            Button("恢复默认常驻（复制 / 粘贴）") {
+                store.resetRestingSlots()
+            }
+        }
+    }
+
+    private func triggerRestingSlot(_ slot: RestingSlot) {
+        switch slot {
+        case .copyAll: onCopyAll()
+        case .paste: onPaste()
+        case .cutAll: onCutAll()
+        case .clearInput: onClearInput()
+        case .modeToggle:
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                store.autoSend.toggle()
+            }
+            store.showToast(store.autoSend ? "已切换为：直接发送" : "已切换为：仅填入")
+        case .command(let cmdId):
+            if let cmd = store.command(for: cmdId) {
+                onRunCommand(cmd, nil)
+            }
+        }
+    }
+
+    private func hintForRestingSlot(_ slot: RestingSlot) -> HoverHint {
+        switch slot {
+        case .copyAll:
+            return HoverHint(badge: "复制", description: "一键复制当前输入框全部内容（右键可替换按钮）")
+        case .paste:
+            let desc = store.clipboardPreview.isEmpty
+                ? "粘贴剪贴板到当前输入框（右键可替换）"
+                : "粘贴：\(store.clipboardPreview)"
+            return HoverHint(badge: "粘贴", description: desc)
+        case .cutAll:
+            return HoverHint(badge: "剪切", description: "剪切当前输入框全部内容（右键可替换）")
+        case .clearInput:
+            return HoverHint(badge: "清空", description: "清空当前输入框全部文字（右键可替换）")
+        case .modeToggle:
+            return HoverHint(
+                badge: store.autoSend ? "直接发送" : "仅填入",
+                description: "点击切换斜杠命令的触发方式（右键可替换）"
+            )
+        case .command(let cmdId):
+            if let cmd = store.command(for: cmdId) {
+                return HoverHint(badge: cmd.command, description: cmd.summary)
+            }
+            return HoverHint(badge: cmdId, description: "快捷命令（右键可替换）")
+        }
+    }
+
+    // MARK: - Expanded Tray Content
+
+    private var expandedTrayContent: some View {
+        HStack(spacing: 4) {
+            if expandsLeft {
+                compactControlsCluster
+                hairlineDivider
+                accessibilityMiniButtonIfNeeded
+                commandsStrip
+                hairlineDivider
+            } else {
+                hairlineDivider
+                commandsStrip
+                accessibilityMiniButtonIfNeeded
+                hairlineDivider
+                compactControlsCluster
+            }
+        }
+        .padding(.horizontal, 2)
+    }
+
+    @ViewBuilder
+    private var accessibilityMiniButtonIfNeeded: some View {
+        if !store.hasAccessibilityPermission {
+            Button(action: onRequestAccessibility) {
+                HStack(spacing: 3) {
+                    Image(systemName: "lock.open.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("授权")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(Color.orange)
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.orange.opacity(0.14))
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                updateHoverHint(
+                    hovering: hovering,
+                    key: "__perm",
+                    hint: HoverHint(badge: "需要授权", description: "开启 macOS 辅助功能权限以注入命令与复制粘贴")
+                )
+            }
+        }
+    }
+
+    private var commandsStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                ForEach(expandedTrayCommands) { item in
+                    let isHovered = (hoveredId == item.id)
+                    Button {
+                        onRunCommand(item, nil)
+                    } label: {
+                        commandLabelView(item, isHovered: isHovered)
+                            .padding(.horizontal, 8.5)
+                            .frame(height: 28)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isHovered ? Color.primary.opacity(0.085) : Color.clear)
+                            )
+                            .scaleEffect(isHovered ? 1.04 : 1.0)
+                            .animation(.spring(response: 0.22, dampingFraction: 0.70), value: isHovered)
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        hoveredId = hovering ? item.id : (hoveredId == item.id ? nil : hoveredId)
+                        updateHoverHint(
+                            hovering: hovering,
+                            key: item.id,
+                            hint: HoverHint(badge: item.command, description: item.summary)
+                        )
+                    }
+                    .contextMenu {
+                        Button("仅填入输入框 (\(item.command) )") { onRunCommand(item, false) }
+                        Button("填入并立即发送 (\(item.command))") { onRunCommand(item, true) }
+                        Divider()
+                        Button("固定到收起态角标常驻") {
+                            store.addRestingSlot(.command(item.id))
+                        }
+                        Button("从展开栏取消置顶") {
+                            store.togglePin(item)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: 410)
+    }
+
+    private var compactControlsCluster: some View {
+        HStack(spacing: 3) {
+            // Minimal Fill / Send mode toggle
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                    store.autoSend.toggle()
+                }
+                hoverHint = HoverHint(
+                    badge: store.autoSend ? "发送模式" : "填入模式",
+                    description: store.autoSend ? "点击命令后自动回车直接发送" : "点击命令后仅填入输入框并留空格"
+                )
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(store.autoSend ? Color.orange : Color.accentColor)
+                        .frame(width: 6, height: 6)
+                    Text(store.autoSend ? "发送" : "填入")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(store.autoSend ? Color.orange : Color.primary.opacity(0.82))
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 26)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(
+                            store.autoSend
+                                ? Color.orange.opacity(hoveredId == "__mode" ? 0.18 : 0.11)
+                                : Color.primary.opacity(hoveredId == "__mode" ? 0.10 : 0.055)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                hoveredId = hovering ? "__mode" : (hoveredId == "__mode" ? nil : hoveredId)
+                updateHoverHint(
+                    hovering: hovering,
+                    key: "__mode",
+                    hint: HoverHint(
+                        badge: store.autoSend ? "当前：直接发送" : "当前：仅填入",
+                        description: store.autoSend ? "点击切换为「仅填入并留空格」" : "点击切换为「填入并直接发送」"
+                    )
+                )
+            }
+
+            // All commands & resting-slot settings button
+            Button(action: onTogglePicker) {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(uiState.isPickerOpen ? Color.accentColor : Color.primary.opacity(0.72))
+                    .frame(width: 28, height: 28)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(
+                                uiState.isPickerOpen
+                                    ? Color.accentColor.opacity(0.14)
+                                    : (hoveredId == "__all" ? Color.primary.opacity(0.085) : Color.clear)
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                hoveredId = hovering ? "__all" : (hoveredId == "__all" ? nil : hoveredId)
+                updateHoverHint(
+                    hovering: hovering,
+                    key: "__all",
+                    hint: HoverHint(badge: "全部命令", description: "搜索全部 \(store.allCommands.count) 个命令/Skills · 自定义常驻角标")
+                )
+            }
+        }
+    }
+
+    private func updateHoverHint(hovering: Bool, key: String, hint: HoverHint) {
+        if hovering {
+            hoverHint = hint
+        } else if hoveredId == nil || hoveredId == key {
+            hoverHint = nil
+        }
+    }
+
+    private func commandLabelView(_ item: CommandItem, isHovered: Bool) -> some View {
+        HStack(spacing: 0.5) {
+            if item.label.hasPrefix("/") {
+                Text("/")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(isHovered ? Color.accentColor : Color.secondary.opacity(0.65))
+                Text(item.displayWithoutLeadingSlash)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.88))
+            } else {
+                Text(item.label)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.88))
+            }
+        }
+        .lineLimit(1)
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.11))
+            .frame(width: 0.8, height: 17)
+            .padding(.horizontal, 2)
+    }
+}
+
+// MARK: - Apple Flat Minimalist Command Picker & Resting-Slot Manager
+
+struct CommandPickerView: View {
+    @ObservedObject var store: CommandStore
+    let onPickCommand: (CommandItem) -> Void
+    let onClose: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var searchText: String = ""
+    @State private var selectedCategory: CommandCategory? = nil
+    @State private var showAddForm: Bool = false
+    @State private var newCommandText: String = ""
+    @State private var newLabelText: String = ""
+    @State private var newSummaryText: String = ""
+    @FocusState private var searchFocused: Bool
+
+    private var surfaceColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.125, green: 0.125, blue: 0.135).opacity(0.97)
+            : Color(red: 0.992, green: 0.992, blue: 0.996).opacity(0.98)
+    }
+
+    private var subtleFill: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.045)
+    }
+
+    private var hairlineColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+    }
+
+    private var filteredCommands: [CommandItem] {
+        store.allCommands.filter { item in
+            if let cat = selectedCategory, item.category != cat {
+                return false
+            }
+            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if q.isEmpty { return true }
+            return item.command.lowercased().contains(q)
+                || item.label.lowercased().contains(q)
+                || item.summary.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Search header
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                TextField("搜索 / 命令或本地 Skills…", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .focused($searchFocused)
+                    .onSubmit {
+                        if let first = filteredCommands.first {
+                            onPickCommand(first)
+                        }
+                    }
+
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary.opacity(0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    store.refreshSkills()
+                    store.showToast("已刷新本地 Skills（\(store.allCommands.count) 项）")
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help("重新扫描本地 Skills")
+
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("关闭 (Esc)")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+
+            Divider().overlay(hairlineColor)
+
+            // Resting Badge Customization Strip
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("角标外常驻显示（收起时可见，最多 \(CommandStore.maxRestingSlots) 项）")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Menu {
+                        Section("基础操作") {
+                            ForEach(RestingSlot.builtInActionSlots) { slot in
+                                Button(slot.builtInTitle ?? "") {
+                                    store.addRestingSlot(slot)
+                                }
+                            }
+                        }
+                        Section("常用命令") {
+                            ForEach(store.pinnedCommands) { cmd in
+                                Button(cmd.label) {
+                                    store.addRestingSlot(.command(cmd.id))
+                                }
+                            }
+                        }
+                    } label: {
+                        Text("+ 添加")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    Button("恢复默认") {
+                        store.resetRestingSlots()
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 6) {
+                    if store.restingSlots.isEmpty {
+                        Text("未设置常驻项（收起时仅显示 Gemini 角标）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary.opacity(0.8))
+                    } else {
+                        ForEach(store.restingSlots) { slot in
+                            HStack(spacing: 4) {
+                                if let icon = slot.builtInIcon {
+                                    Image(systemName: icon)
+                                        .font(.system(size: 10.5))
+                                }
+                                Text(store.title(for: slot))
+                                    .font(.system(size: 11, weight: .medium))
+                                Button {
+                                    store.removeRestingSlot(slot)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(subtleFill)
+                            )
+                        }
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+
+            Divider().overlay(hairlineColor)
+
+            // Category Tabs + Custom Command Trigger
+            HStack(spacing: 6) {
+                categoryTab(title: "全部", count: store.allCommands.count, selected: selectedCategory == nil) {
+                    selectedCategory = nil
+                }
+                ForEach(CommandCategory.allCases) { cat in
+                    let count = store.allCommands.filter { $0.category == cat }.count
+                    categoryTab(title: cat.rawValue, count: count, selected: selectedCategory == cat) {
+                        selectedCategory = cat
+                    }
+                }
+                Spacer()
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        showAddForm.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: showAddForm ? "minus" : "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("新命令")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+            // Quick-add custom command drawer
+            if showAddForm {
+                VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        TextField("输入命令或常用语，如 /fix 或 帮我审查这段代码", text: $newCommandText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                        TextField("短名（可选）", text: $newLabelText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                            .frame(width: 96)
+                    }
+                    HStack(spacing: 6) {
+                        TextField("说明（可选）", text: $newSummaryText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                        Button("添加") {
+                            store.addCustomCommand(
+                                command: newCommandText,
+                                label: newLabelText,
+                                summary: newSummaryText
+                            )
+                            newCommandText = ""
+                            newLabelText = ""
+                            newSummaryText = ""
+                            showAddForm = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(newCommandText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 9)
+            }
+
+            Divider().overlay(hairlineColor)
+
+            // Command List
+            if filteredCommands.isEmpty {
+                VStack(spacing: 6) {
+                    Text("没有找到匹配的命令")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(filteredCommands) { item in
+                            FlatPickerRowView(
+                                item: item,
+                                isPinnedToTray: store.isPinned(item),
+                                isInResting: store.isInRestingSlots(.command(item.id)),
+                                onSelect: { onPickCommand(item) },
+                                onTogglePinToTray: { store.togglePin(item) },
+                                onToggleResting: {
+                                    let slot = RestingSlot.command(item.id)
+                                    if store.isInRestingSlots(slot) {
+                                        store.removeRestingSlot(slot)
+                                    } else {
+                                        store.addRestingSlot(slot)
+                                    }
+                                },
+                                onDelete: item.isCustom ? { store.removeCustomCommand(item) } : nil
+                            )
+                        }
+                    }
+                    .padding(8)
+                }
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(surfaceColor)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(hairlineColor, lineWidth: 0.7)
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(width: 460, height: 420)
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                searchFocused = true
+            }
+        }
+    }
+
+    private func categoryTab(title: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text("\(title) \(count)")
+                .font(.system(size: 11, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.white : Color.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(selected ? Color.accentColor : subtleFill)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct FlatPickerRowView: View {
+    let item: CommandItem
+    let isPinnedToTray: Bool
+    let isInResting: Bool
+    let onSelect: () -> Void
+    let onTogglePinToTray: () -> Void
+    let onToggleResting: () -> Void
+    let onDelete: (() -> Void)?
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onSelect) {
+                HStack(spacing: 8) {
+                    Text(item.label)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(minWidth: 108, alignment: .leading)
+                        .lineLimit(1)
+
+                    Text(item.summary)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onToggleResting) {
+                Image(systemName: isInResting ? "star.fill" : "star")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isInResting ? Color.orange : Color.secondary.opacity(0.6))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help(isInResting ? "从角标外常驻移出" : "固定到角标外常驻（收起时也可见）")
+
+            Button(action: onTogglePinToTray) {
+                Image(systemName: isPinnedToTray ? "pin.fill" : "pin")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isPinnedToTray ? Color.accentColor : Color.secondary.opacity(0.6))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help(isPinnedToTray ? "从悬停展开栏移除" : "加入悬停展开栏")
+
+            if let onDelete {
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.red.opacity(0.75))
+                        .frame(width: 20, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("删除此自定义命令")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isHovered ? Color.primary.opacity(0.065) : Color.clear)
+        )
+        .onHover { isHovered = $0 }
+    }
+}

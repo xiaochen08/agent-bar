@@ -211,8 +211,8 @@ enum KeyInjector {
         }
     }
 
-    /// Pastes the current system clipboard into the currently focused chat box.
-    static func pasteIntoInputBox(completion: @escaping (Bool, String) -> Void) {
+    /// Pastes the current system clipboard into the currently focused chat box (optionally sending immediately).
+    static func pasteIntoInputBox(autoSend: Bool = false, completion: @escaping (Bool, String) -> Void) {
         guard isAccessibilityTrusted() else {
             completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
@@ -226,7 +226,13 @@ enum KeyInjector {
         }
 
         postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
-        if let str = pb.string(forType: .string), !str.isEmpty {
+
+        if autoSend {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
+                completion(true, "已粘贴并发送")
+            }
+        } else if let str = pb.string(forType: .string), !str.isEmpty {
             completion(true, "已粘贴 \(str.count) 字")
         } else {
             completion(true, "已粘贴剪贴板内容")

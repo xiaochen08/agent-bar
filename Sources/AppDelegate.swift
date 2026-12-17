@@ -78,8 +78,8 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onClearInput: { [weak self] in
                 self?.handleClearInput()
             },
-            onPaste: { [weak self] in
-                self?.handlePaste()
+            onPaste: { [weak self] autoSend in
+                self?.handlePaste(autoSend: autoSend)
             },
             onDoubaoVoice: { [weak self] in
                 self?.handleDoubaoVoice()
@@ -400,9 +400,9 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func handlePaste() {
+    private func handlePaste(autoSend: Bool) {
         closePicker()
-        KeyInjector.pasteIntoInputBox { [weak self] ok, msg in
+        KeyInjector.pasteIntoInputBox(autoSend: autoSend) { [weak self] ok, msg in
             self?.store.showToast(msg, isWarning: !ok)
         }
     }
@@ -450,8 +450,8 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let pickerView = CommandPickerView(
             store: store,
-            onPickCommand: { [weak self] item in
-                self?.runCommand(item, overrideAutoSend: nil)
+            onPickCommand: { [weak self] item, autoSend in
+                self?.runCommand(item, overrideAutoSend: autoSend)
             },
             onClose: { [weak self] in
                 self?.closePicker()

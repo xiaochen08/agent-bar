@@ -342,6 +342,41 @@ final class BadgeUIState: ObservableObject {
     }
 }
 
+// MARK: - Single-Click vs Double-Click Disambiguator (Works reliably in NonActivatingPanel)
+
+@MainActor
+final class ClickDisambiguator: ObservableObject {
+    private var pendingWorkItem: DispatchWorkItem?
+    private var pendingKey: String?
+
+    /// Debounces single click by `window` (default 220ms) so a rapid second click cancels the single-click
+    /// and executes `onDouble` cleanly without inserting duplicate text.
+    func handleClick(
+        key: String,
+        window: TimeInterval = 0.22,
+        onSingle: @escaping () -> Void,
+        onDouble: @escaping () -> Void
+    ) {
+        if pendingKey == key, let existing = pendingWorkItem {
+            existing.cancel()
+            pendingWorkItem = nil
+            pendingKey = nil
+            onDouble()
+            return
+        }
+
+        pendingWorkItem?.cancel()
+        pendingKey = key
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingWorkItem = nil
+            self?.pendingKey = nil
+            onSingle()
+        }
+        pendingWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + window, execute: work)
+    }
+}
+
 // MARK: - Hover Hint Model & Capsule Frame PreferenceKey
 
 private struct HoverHint: Equatable {
@@ -371,12 +406,13 @@ struct FloatingBadgeView: View {
     let onCopySelection: () -> Void
     let onCutAll: () -> Void
     let onClearInput: () -> Void
-    let onPaste: () -> Void
+    let onPaste: (Bool) -> Void
     let onDoubaoVoice: () -> Void
     let onTogglePicker: () -> Void
     let onRequestAccessibility: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var clicker = ClickDisambiguator()
     @State private var hoveredId: String? = nil
     @State private var hoverHint: HoverHint? = nil
 
@@ -721,11 +757,21 @@ struct FloatingBadgeView: View {
 
     private func triggerRestingSlot(_ slot: RestingSlot) {
         switch slot {
-        case .copyAll: onCopyAll()
-        case .paste: onPaste()
-        case .doubaoVoice: onDoubaoVoice()
-        case .cutAll: onCutAll()
-        case .clearInput: onClearInput()
+        case .copyAll:
+            onCopyAll()
+        case .paste:
+            clicker.handleClick(
+                key: "slot:paste",
+                onSingle: { onPaste(false) },
+                onDouble: { onPaste(true) }
+            )
+        case .doubaoVoice:
+            // Voice stays immediate single-click (excluded from double-click delay)
+            onDoubaoVoice()
+        case .cutAll:
+            onCutAll()
+        case .clearInput:
+            onClearInput()
         case .modeToggle:
             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                 store.autoSend.toggle()
@@ -733,7 +779,11 @@ struct FloatingBadgeView: View {
             store.showToast(store.autoSend ? "已切换为：直接发送" : "已切换为：仅填入")
         case .command(let cmdId):
             if let cmd = store.command(for: cmdId) {
-                onRunCommand(cmd, nil)
+                clicker.handleClick(
+                    key: "slot:cmd:\(cmd.id)",
+                    onSingle: { onRunCommand(cmd, false) },
+                    onDouble: { onRunCommand(cmd, true) }
+                )
             }
         }
     }
@@ -741,28 +791,28 @@ struct FloatingBadgeView: View {
     private func hintForRestingSlot(_ slot: RestingSlot) -> HoverHint {
         switch slot {
         case .copyAll:
-            return HoverHint(badge: "复制", description: "一键复制当前输入框全部内容（右键可替换按钮）")
+            return HoverHint(badge: "复制", description: "单击复制当前输入框全部内容（右键可替换按钮）")
         case .paste:
             let desc = store.clipboardPreview.isEmpty
-                ? "粘贴剪贴板到当前输入框（右键可替换）"
-                : "粘贴：\(store.clipboardPreview)"
+                ? "单击粘贴 · 双击粘贴并直接发送（右键可替换）"
+                : "单击粘贴 · 双击发送：\(store.clipboardPreview)"
             return HoverHint(badge: "粘贴", description: desc)
         case .doubaoVoice:
-            return HoverHint(badge: "豆包语音", description: "单击自动双击右 ⌥ 拉起豆包语音输入（右键可替换）")
+            return HoverHint(badge: "豆包语音", description: "单击立即触发双击右 ⌥ 拉起语音输入（右键可替换）")
         case .cutAll:
-            return HoverHint(badge: "剪切", description: "剪切当前输入框全部内容（右键可替换）")
+            return HoverHint(badge: "剪切", description: "单击剪切当前输入框全部内容（右键可替换）")
         case .clearInput:
-            return HoverHint(badge: "清空", description: "清空当前输入框全部文字（右键可替换）")
+            return HoverHint(badge: "清空", description: "单击清空当前输入框全部文字（右键可替换）")
         case .modeToggle:
             return HoverHint(
-                badge: store.autoSend ? "直接发送" : "仅填入",
-                description: "点击切换斜杠命令的触发方式（右键可替换）"
+                badge: "模式",
+                description: "已升级为全局：单击填入 · 双击直接发送（右键可替换）"
             )
         case .command(let cmdId):
             if let cmd = store.command(for: cmdId) {
-                return HoverHint(badge: cmd.command, description: cmd.summary)
+                return HoverHint(badge: cmd.command, description: "\(cmd.summary)（单击填入 · 双击发送）")
             }
-            return HoverHint(badge: cmdId, description: "快捷命令（右键可替换）")
+            return HoverHint(badge: cmdId, description: "单击填入 · 双击发送（右键可替换）")
         }
     }
 
@@ -822,7 +872,11 @@ struct FloatingBadgeView: View {
                 ForEach(expandedTrayCommands) { item in
                     let isHovered = (hoveredId == item.id)
                     Button {
-                        onRunCommand(item, nil)
+                        clicker.handleClick(
+                            key: "tray:\(item.id)",
+                            onSingle: { onRunCommand(item, false) },
+                            onDouble: { onRunCommand(item, true) }
+                        )
                     } label: {
                         commandLabelView(item, isHovered: isHovered)
                             .padding(.horizontal, 8.5)
@@ -840,7 +894,7 @@ struct FloatingBadgeView: View {
                         updateHoverHint(
                             hovering: hovering,
                             key: item.id,
-                            hint: HoverHint(badge: item.command, description: item.summary)
+                            hint: HoverHint(badge: item.command, description: "\(item.summary)（单击填入 · 双击发送）")
                         )
                     }
                     .contextMenu {
@@ -862,48 +916,6 @@ struct FloatingBadgeView: View {
 
     private var compactControlsCluster: some View {
         HStack(spacing: 3) {
-            // Minimal Fill / Send mode toggle
-            Button {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
-                    store.autoSend.toggle()
-                }
-                hoverHint = HoverHint(
-                    badge: store.autoSend ? "发送模式" : "填入模式",
-                    description: store.autoSend ? "点击命令后自动回车直接发送" : "点击命令后仅填入输入框并留空格"
-                )
-            } label: {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(store.autoSend ? Color.orange : Color.accentColor)
-                        .frame(width: 6, height: 6)
-                    Text(store.autoSend ? "发送" : "填入")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(store.autoSend ? Color.orange : Color.primary.opacity(0.82))
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 26)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            store.autoSend
-                                ? Color.orange.opacity(hoveredId == "__mode" ? 0.18 : 0.11)
-                                : Color.primary.opacity(hoveredId == "__mode" ? 0.10 : 0.055)
-                        )
-                )
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering in
-                hoveredId = hovering ? "__mode" : (hoveredId == "__mode" ? nil : hoveredId)
-                updateHoverHint(
-                    hovering: hovering,
-                    key: "__mode",
-                    hint: HoverHint(
-                        badge: store.autoSend ? "当前：直接发送" : "当前：仅填入",
-                        description: store.autoSend ? "点击切换为「仅填入并留空格」" : "点击切换为「填入并直接发送」"
-                    )
-                )
-            }
-
             // All commands & resting-slot settings button
             Button(action: onTogglePicker) {
                 Image(systemName: "square.grid.2x2")
@@ -925,7 +937,7 @@ struct FloatingBadgeView: View {
                 updateHoverHint(
                     hovering: hovering,
                     key: "__all",
-                    hint: HoverHint(badge: "全部命令", description: "搜索全部 \(store.allCommands.count) 个命令/Skills · 自定义常驻角标")
+                    hint: HoverHint(badge: "全部命令", description: "搜索全部 \(store.allCommands.count) 个命令/Skills · 单击填入 / 双击发送")
                 )
             }
         }
@@ -969,10 +981,11 @@ struct FloatingBadgeView: View {
 
 struct CommandPickerView: View {
     @ObservedObject var store: CommandStore
-    let onPickCommand: (CommandItem) -> Void
+    let onPickCommand: (CommandItem, Bool) -> Void
     let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var clicker = ClickDisambiguator()
     @State private var searchText: String = ""
     @State private var selectedCategory: CommandCategory? = nil
     @State private var showAddForm: Bool = false
@@ -1022,7 +1035,7 @@ struct CommandPickerView: View {
                     .focused($searchFocused)
                     .onSubmit {
                         if let first = filteredCommands.first {
-                            onPickCommand(first)
+                            onPickCommand(first, false)
                         }
                     }
 
@@ -1222,7 +1235,13 @@ struct CommandPickerView: View {
                                 item: item,
                                 isPinnedToTray: store.isPinned(item),
                                 isInResting: store.isInRestingSlots(.command(item.id)),
-                                onSelect: { onPickCommand(item) },
+                                onSelect: {
+                                    clicker.handleClick(
+                                        key: "picker:\(item.id)",
+                                        onSingle: { onPickCommand(item, false) },
+                                        onDouble: { onPickCommand(item, true) }
+                                    )
+                                },
                                 onTogglePinToTray: { store.togglePin(item) },
                                 onToggleResting: {
                                     let slot = RestingSlot.command(item.id)

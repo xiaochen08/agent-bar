@@ -15,19 +15,32 @@ struct ClipboardHistoryItem: Identifiable, Equatable {
     let id: UUID
     let text: String
     let capturedAt: Date
+    let menuTitle: String
 
-    var menuTitle: String {
-        let lines = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        let singleLine = text
+    init(id: UUID = UUID(), text: String, capturedAt: Date = Date()) {
+        self.id = id
+        self.text = text
+        self.capturedAt = capturedAt
+
+        // Precompute menuTitle once on capture instead of recomputing on every SwiftUI render
+        var nonEmptyLines = 0
+        text.enumerateLines { line, _ in
+            if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                nonEmptyLines += 1
+            }
+        }
+        let prefixSlice = text.prefix(120)
+        let singleLine = prefixSlice
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\t", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let preview = singleLine.count > 40 ? String(singleLine.prefix(40)) + "…" : singleLine
-        if lines.count > 1 {
-            return "\(preview)（\(lines.count)行 · \(text.count)字）"
+        if nonEmptyLines > 1 {
+            self.menuTitle = "\(preview)（\(nonEmptyLines)行 · \(text.count)字）"
+        } else {
+            self.menuTitle = "\(preview)（\(text.count)字）"
         }
-        return "\(preview)（\(text.count)字）"
     }
 }
 
@@ -52,17 +65,17 @@ enum AgentProfile: String, Codable, CaseIterable, Identifiable {
 }
 
 enum VisibilityMode: String, Codable, CaseIterable {
-    case alwaysOn = "alwaysOn"         // Available in every app & browser (default)
-    case aiAndDevApps = "aiAndDevApps" // Only in recognized AI agents, terminals, IDEs & whitelisted apps
+    case alwaysOn = "alwaysOn"
+    case aiAndDevApps = "aiAndDevApps"
 }
 
-struct CommandItem: Identifiable, Codable, Equatable {
+struct CommandItem: Identifiable, Codable, Equatable, Sendable {
     let id: String
-    var command: String          // e.g. "/plan" or custom text
-    var label: String            // Short label shown on pill, e.g. "/plan"
-    var summary: String          // Description shown in tooltip & picker
+    var command: String
+    var label: String
+    var summary: String
     var category: CommandCategory
-    var sourceTag: String? = nil // e.g. "Antigravity", "Codex", "Claude", "Cursor", "通用"
+    var sourceTag: String? = nil
     var isCustom: Bool = false
 
     static func normalizedCommand(_ raw: String) -> String {
@@ -77,7 +90,6 @@ struct CommandItem: Identifiable, Codable, Equatable {
     }
 }
 
-/// Items permanently visible outside the collapsed corner badge.
 enum RestingSlot: Codable, Equatable, Identifiable, Hashable {
     case copyAll
     case paste
@@ -158,7 +170,6 @@ struct PersistedConfig: Codable {
     var offsetsByApp: [String: SavedOffset]?
     var defaultOffsetX: Double?
     var defaultOffsetY: Double?
-    // Legacy migration fields from agy-command-bar
     var offsetX: Double?
     var offsetY: Double?
 }
@@ -166,50 +177,68 @@ struct PersistedConfig: Codable {
 @MainActor
 final class CommandStore: ObservableObject {
     @Published var allCommands: [CommandItem] = []
+    @Published private(set) var pinnedCommands: [CommandItem] = []
+    @Published private(set) var expandedTrayCommands: [CommandItem] = []
+    @Published private(set) var categoryCounts: [CommandCategory: Int] = [:]
+
     @Published var customPinnedIds: [String]? = nil {
-        didSet { saveConfig() }
+        didSet {
+            rebuildDerivedCaches()
+            scheduleSaveConfig()
+        }
     }
     @Published var restingSlots: [RestingSlot] = [.copyAll, .paste, .doubaoVoice] {
-        didSet { saveConfig() }
+        didSet {
+            rebuildDerivedCaches()
+            scheduleSaveConfig()
+        }
     }
     @Published var customCommands: [CommandItem] = [] {
         didSet {
             rebuildAllCommands()
-            saveConfig()
+            scheduleSaveConfig()
         }
     }
     @Published var autoSend: Bool = false {
-        didSet { saveConfig() }
+        didSet { scheduleSaveConfig() }
     }
     @Published var visibilityMode: VisibilityMode = .alwaysOn {
-        didSet { saveConfig() }
+        didSet { scheduleSaveConfig() }
     }
     @Published var followActiveWindow: Bool = true {
-        didSet { saveConfig() }
+        didSet { scheduleSaveConfig() }
     }
     @Published var autoFocusChatInput: Bool = true {
-        didSet { saveConfig() }
+        didSet { scheduleSaveConfig() }
     }
     @Published var expandDirection: ExpandDirection = .right {
-        didSet { saveConfig() }
+        didSet { scheduleSaveConfig() }
     }
     @Published var preferredProfile: AgentProfile = .auto {
-        didSet { saveConfig() }
+        didSet {
+            rebuildDerivedCaches()
+            scheduleSaveConfig()
+        }
     }
     @Published var whitelistedBundleIds: [String] = [] {
-        didSet { saveConfig() }
+        didSet { scheduleSaveConfig() }
     }
     @Published var offsetsByApp: [String: SavedOffset] = [:] {
-        didSet { saveConfig() }
+        didSet { scheduleSaveConfig() }
     }
     @Published var defaultBadgeOffset: CGPoint = CGPoint(x: 276, y: 158) {
-        didSet { saveConfig() }
+        didSet { scheduleSaveConfig() }
     }
 
-    // Live active target app context
     @Published var activeAppName: String = "通用窗口"
     @Published var activeAppBundleId: String = "default"
-    @Published var detectedProfile: AgentProfile = .universal
+    @Published var detectedProfile: AgentProfile = .universal {
+        didSet {
+            if oldValue != detectedProfile && preferredProfile == .auto && customPinnedIds == nil {
+                rebuildDerivedCaches()
+            }
+        }
+    }
 
     @Published var toastMessage: String? = nil
     @Published var toastIsWarning: Bool = false
@@ -218,21 +247,26 @@ final class CommandStore: ObservableObject {
     @Published var clipboardPreview: String = ""
     @Published var clipboardHistory: [ClipboardHistoryItem] = []
 
-    /// Set true temporarily by KeyInjector while performing internal snapshot/paste/restore
-    /// so injected slash commands don't pollute the user's clipboard history.
     var isInternalClipboardOperation: Bool = false
+
+    // O(1) lookup indices
+    private var commandsById: [String: CommandItem] = [:]
+    private var searchKeyById: [String: String] = [:]
+    private var activePinnedIdSet: Set<String> = []
 
     private var lastObservedPasteboardCount: Int = NSPasteboard.general.changeCount
     private var clipboardMonitorTimer: Timer?
     private var discoveredSkills: [CommandItem] = []
     private var toastClearWorkItem: DispatchWorkItem?
+    private var saveDebounceWorkItem: DispatchWorkItem?
     private var isLoadingConfig = false
+
+    private static let ioQueue = DispatchQueue(label: "com.local.agent-bar.config-io", qos: .utility)
 
     static let maxRestingSlots = 4
     static let maxClipboardHistory = 8
     static let defaultRestingSlots: [RestingSlot] = [.copyAll, .paste, .doubaoVoice]
 
-    // Built-in high-frequency Vibe Coding prompt templates (supports {{clipboard}} variable!)
     static let builtInSnippets: [CommandItem] = [
         CommandItem(
             id: "snippet:debug-error",
@@ -300,9 +334,7 @@ final class CommandStore: ObservableObject {
         )
     ]
 
-    // Built-in slash commands across Antigravity, Codex, Claude, Cursor, OpenCode, etc.
     static let builtInCommands: [CommandItem] = [
-        // Shared cross-agent high-frequency commands
         CommandItem(id: "builtin:/plan", command: "/plan", label: "/plan", summary: "先制定分步计划再执行复杂任务（通用）", category: .builtin, sourceTag: "通用"),
         CommandItem(id: "builtin:/compact", command: "/compact", label: "/compact", summary: "压缩并总结当前对话上下文，释放窗口（通用）", category: .builtin, sourceTag: "通用"),
         CommandItem(id: "builtin:/clear", command: "/clear", label: "/clear", summary: "清空当前会话上下文重新开始（Codex / Claude）", category: .builtin, sourceTag: "通用"),
@@ -318,8 +350,6 @@ final class CommandStore: ObservableObject {
         CommandItem(id: "builtin:/cost", command: "/cost", label: "/cost", summary: "查看当前会话 Token 消耗与费用统计（Claude）", category: .builtin, sourceTag: "Claude"),
         CommandItem(id: "builtin:/resume", command: "/resume", label: "/resume", summary: "恢复历史对话会话（Claude / Codex）", category: .builtin, sourceTag: "通用"),
         CommandItem(id: "builtin:/fork", command: "/fork", label: "/fork", summary: "从当前节点分叉出一条新对话（Codex）", category: .builtin, sourceTag: "Codex"),
-
-        // Antigravity-specific built-in commands
         CommandItem(id: "builtin:/boost", command: "/boost", label: "/boost", summary: "深度思考、多视角规划与严格验证（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
         CommandItem(id: "builtin:/goal", command: "/goal", label: "/goal", summary: "长时间自主推进，直到目标彻底完成（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
         CommandItem(id: "builtin:/grill-me", command: "/grill-me", label: "/grill-me", summary: "交互式追问访谈对齐需求与方案（Antigravity）", category: .builtin, sourceTag: "Antigravity"),
@@ -367,11 +397,6 @@ final class CommandStore: ObservableObject {
         return Self.defaultPinnedIds(for: effectiveProfile)
     }
 
-    var pinnedCommands: [CommandItem] {
-        let lookup = Dictionary(uniqueKeysWithValues: allCommands.map { ($0.id, $0) })
-        return activePinnedIds.compactMap { lookup[$0] }
-    }
-
     private var configURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/agent-bar/config.json")
@@ -384,7 +409,8 @@ final class CommandStore: ObservableObject {
 
     init() {
         loadConfig()
-        refreshSkills()
+        rebuildAllCommands() // Immediate instant built-ins + snippets (0ms disk blocking)
+        refreshSkillsAsync() // Scan local skills off the main thread
         refreshClipboardPreview()
         captureCurrentClipboardIntoHistory()
         startClipboardHistoryMonitor()
@@ -395,16 +421,22 @@ final class CommandStore: ObservableObject {
         clipboardMonitorTimer?.invalidate()
     }
 
+    // MARK: - Low-Overhead Coalesced Clipboard History Monitor
+
     private func startClipboardHistoryMonitor() {
         clipboardMonitorTimer?.invalidate()
-        clipboardMonitorTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollClipboardHistory()
             }
         }
+        // Timer coalescing cuts energy wakeups drastically
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        clipboardMonitorTimer = timer
     }
 
-    private func pollClipboardHistory() {
+    func pollClipboardHistory() {
         guard !isInternalClipboardOperation else { return }
         let currentCount = NSPasteboard.general.changeCount
         guard currentCount != lastObservedPasteboardCount else { return }
@@ -423,7 +455,7 @@ final class CommandStore: ObservableObject {
             return
         }
         clipboardHistory.removeAll { $0.text == raw }
-        clipboardHistory.insert(ClipboardHistoryItem(id: UUID(), text: raw, capturedAt: Date()), at: 0)
+        clipboardHistory.insert(ClipboardHistoryItem(text: raw), at: 0)
         if clipboardHistory.count > Self.maxClipboardHistory {
             clipboardHistory = Array(clipboardHistory.prefix(Self.maxClipboardHistory))
         }
@@ -434,13 +466,28 @@ final class CommandStore: ObservableObject {
         showToast("已清空剪贴板历史")
     }
 
+    // MARK: - Fast Pre-Indexed Search
+
+    func filterCommands(category: CommandCategory?, query: String) -> [CommandItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if category == nil && q.isEmpty {
+            return allCommands
+        }
+        return allCommands.filter { item in
+            if let cat = category, item.category != cat {
+                return false
+            }
+            if q.isEmpty { return true }
+            return (searchKeyById[item.id] ?? "").contains(q)
+        }
+    }
+
     // MARK: - Per-App Position Memory
 
     func badgeOffset(for bundleId: String) -> CGPoint {
         if let saved = offsetsByApp[bundleId] {
             return saved.cgPoint
         }
-        // Smart default position based on app layout
         if bundleId.lowercased().contains("antigravity") {
             return expandDirection == .right ? CGPoint(x: 276, y: 158) : CGPoint(x: -24, y: 158)
         }
@@ -456,22 +503,24 @@ final class CommandStore: ObservableObject {
         showToast("已重置「\(activeAppName)」的角标位置")
     }
 
-    // MARK: - Command & Pin Management
+    // MARK: - O(1) Command Lookups & Pin Management
 
+    @inline(__always)
     func command(for id: String) -> CommandItem? {
-        allCommands.first { $0.id == id }
+        commandsById[id]
     }
 
     func title(for slot: RestingSlot) -> String {
         if let t = slot.builtInTitle { return t }
         if case .command(let cmdId) = slot {
-            return command(for: cmdId)?.label ?? cmdId
+            return commandsById[cmdId]?.label ?? cmdId
         }
         return ""
     }
 
+    @inline(__always)
     func isPinned(_ item: CommandItem) -> Bool {
-        activePinnedIds.contains(item.id)
+        activePinnedIdSet.contains(item.id)
     }
 
     func togglePin(_ item: CommandItem) {
@@ -528,8 +577,6 @@ final class CommandStore: ObservableObject {
         showToast("角标常驻已恢复默认（复制 / 粘贴 / 豆包语音）")
     }
 
-    // MARK: - Whitelist Management
-
     func toggleWhitelist(bundleId: String, appName: String) {
         if let idx = whitelistedBundleIds.firstIndex(of: bundleId) {
             whitelistedBundleIds.remove(at: idx)
@@ -573,14 +620,28 @@ final class CommandStore: ObservableObject {
         showToast("已删除 \(item.label)")
     }
 
-    func refreshSkills() {
-        discoveredSkills = UniversalSkillScanner.scanAllSkills()
-        rebuildAllCommands()
+    func refreshSkills(notifyWhenDone: Bool = false) {
+        refreshSkillsAsync(notifyWhenDone: notifyWhenDone)
+    }
+
+    private func refreshSkillsAsync(notifyWhenDone: Bool = false) {
+        Task.detached(priority: .userInitiated) {
+            let scanned = UniversalSkillScanner.scanAllSkills()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.discoveredSkills = scanned
+                self.rebuildAllCommands()
+                if notifyWhenDone {
+                    self.showToast("已刷新全部本地 Skills（共 \(self.allCommands.count) 项）")
+                }
+            }
+        }
     }
 
     func refreshClipboardPreview() {
         if let str = NSPasteboard.general.string(forType: .string) {
-            let singleLine = str
+            let slice = str.prefix(140)
+            let singleLine = slice
                 .replacingOccurrences(of: "\r\n", with: " ")
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -608,28 +669,54 @@ final class CommandStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
+    // MARK: - Pre-Indexed Cache Rebuilders
+
     private func rebuildAllCommands() {
         var result: [CommandItem] = []
-        var seenCommands = Set<String>()
+        result.reserveCapacity(Self.builtInCommands.count + Self.builtInSnippets.count + discoveredSkills.count + customCommands.count)
 
-        for item in Self.builtInCommands {
-            result.append(item)
-            seenCommands.insert(item.command.lowercased())
-        }
-        for snippet in Self.builtInSnippets {
-            result.append(snippet)
-        }
-        for skill in discoveredSkills {
-            if !seenCommands.contains(skill.command.lowercased()) {
-                result.append(skill)
-                seenCommands.insert(skill.command.lowercased())
+        var seenCommands = Set<String>()
+        var byId: [String: CommandItem] = [:]
+        var searchKeys: [String: String] = [:]
+        var counts: [CommandCategory: Int] = [:]
+
+        func appendItem(_ item: CommandItem, deduplicateByCommand: Bool) {
+            if deduplicateByCommand {
+                let lowerCmd = item.command.lowercased()
+                guard seenCommands.insert(lowerCmd).inserted else { return }
             }
+            result.append(item)
+            byId[item.id] = item
+            searchKeys[item.id] = "\(item.command) \(item.label) \(item.summary) \(item.sourceTag ?? "")".lowercased()
+            counts[item.category, default: 0] += 1
         }
-        for custom in customCommands {
-            result.append(custom)
-        }
+
+        for item in Self.builtInCommands { appendItem(item, deduplicateByCommand: true) }
+        for snippet in Self.builtInSnippets { appendItem(snippet, deduplicateByCommand: false) }
+        for skill in discoveredSkills { appendItem(skill, deduplicateByCommand: true) }
+        for custom in customCommands { appendItem(custom, deduplicateByCommand: false) }
+
+        commandsById = byId
+        searchKeyById = searchKeys
+        categoryCounts = counts
         allCommands = result
+        rebuildDerivedCaches()
     }
+
+    private func rebuildDerivedCaches() {
+        let ids = activePinnedIds
+        activePinnedIdSet = Set(ids)
+        let pinned = ids.compactMap { commandsById[$0] }
+        pinnedCommands = pinned
+
+        let restingCmdIds = Set(restingSlots.compactMap { slot -> String? in
+            if case .command(let id) = slot { return id }
+            return nil
+        })
+        expandedTrayCommands = pinned.filter { !restingCmdIds.contains($0.id) }
+    }
+
+    // MARK: - Debounced Async Config Persistence (Zero Main-Thread Disk Blocking!)
 
     private func loadConfig() {
         isLoadingConfig = true
@@ -652,7 +739,6 @@ final class CommandStore: ObservableObject {
             return
         }
 
-        // Only keep customPinnedIds if it wasn't just the old Antigravity-only default list
         let legacyDefaults = Set([
             "builtin:/plan", "builtin:/compact", "builtin:/boost",
             "builtin:/goal", "builtin:/grill-me", "builtin:/browser", "builtin:/learn"
@@ -674,14 +760,15 @@ final class CommandStore: ObservableObject {
         whitelistedBundleIds = cfg.whitelistedBundleIds ?? []
         offsetsByApp = cfg.offsetsByApp ?? [:]
 
-        // Migrate legacy Antigravity offset cleanly
         if offsetsByApp.isEmpty, let ox = cfg.offsetX, let oy = cfg.offsetY {
             offsetsByApp["com.google.antigravity"] = SavedOffset(CGPoint(x: ox, y: oy))
         }
     }
 
-    private func saveConfig() {
+    private func scheduleSaveConfig() {
         guard !isLoadingConfig else { return }
+        saveDebounceWorkItem?.cancel()
+
         let cfg = PersistedConfig(
             pinnedIds: customPinnedIds,
             restingSlots: restingSlots,
@@ -699,17 +786,25 @@ final class CommandStore: ObservableObject {
             offsetX: nil,
             offsetY: nil
         )
-        let dir = configURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(cfg) {
-            try? data.write(to: configURL, options: .atomic)
+        let targetURL = configURL
+
+        let work = DispatchWorkItem {
+            Self.ioQueue.async {
+                let dir = targetURL.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                if let data = try? encoder.encode(cfg) {
+                    try? data.write(to: targetURL, options: .atomic)
+                }
+            }
         }
+        saveDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 }
 
-// MARK: - Universal Multi-Agent Skill & Command Scanner
+// MARK: - High-Speed Header-Only (2KB) Universal Multi-Agent Skill Scanner
 
 enum UniversalSkillScanner {
     private struct SkillSource {
@@ -723,32 +818,24 @@ enum UniversalSkillScanner {
         let home = fm.homeDirectoryForCurrentUser
 
         var sources: [SkillSource] = [
-            // Shared / User custom skills
             SkillSource(root: home.appendingPathComponent(".agents/skills"), tag: "通用", isFlatMarkdownCommands: false),
             SkillSource(root: home.appendingPathComponent(".gemini/config/skills"), tag: "Antigravity", isFlatMarkdownCommands: false),
-            // Codex skills
             SkillSource(root: home.appendingPathComponent(".codex/skills"), tag: "Codex", isFlatMarkdownCommands: false),
-            // Claude Code skills & slash commands
             SkillSource(root: home.appendingPathComponent(".claude/skills"), tag: "Claude", isFlatMarkdownCommands: false),
             SkillSource(root: home.appendingPathComponent(".claude/commands"), tag: "Claude", isFlatMarkdownCommands: true),
-            // Cursor skills & commands
             SkillSource(root: home.appendingPathComponent(".cursor/skills"), tag: "Cursor", isFlatMarkdownCommands: false),
             SkillSource(root: home.appendingPathComponent(".cursor/skills-cursor"), tag: "Cursor", isFlatMarkdownCommands: false),
             SkillSource(root: home.appendingPathComponent(".cursor/commands"), tag: "Cursor", isFlatMarkdownCommands: true),
-            // OpenCode skills & commands
             SkillSource(root: home.appendingPathComponent(".config/opencode/skills"), tag: "OpenCode", isFlatMarkdownCommands: false),
             SkillSource(root: home.appendingPathComponent(".config/opencode/commands"), tag: "OpenCode", isFlatMarkdownCommands: true)
         ]
 
-        // Antigravity plugin skills
         let agyPluginsDir = home.appendingPathComponent(".gemini/config/plugins")
         if let plugins = try? fm.contentsOfDirectory(at: agyPluginsDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
             for plugin in plugins {
                 sources.append(SkillSource(root: plugin.appendingPathComponent("skills"), tag: "Antigravity", isFlatMarkdownCommands: false))
             }
         }
-
-        // Antigravity built-in skills (lowest priority)
         sources.append(SkillSource(root: home.appendingPathComponent(".gemini/antigravity/builtin/skills"), tag: "Antigravity", isFlatMarkdownCommands: false))
 
         var seenNames = Set<String>()
@@ -757,10 +844,9 @@ enum UniversalSkillScanner {
         for source in sources {
             let files = collectFiles(for: source)
             for fileURL in files {
-                guard let parsed = parseSkillOrCommandFile(fileURL, isFlatCommand: source.isFlatMarkdownCommands) else { continue }
+                guard let parsed = parseSkillHeaderFast(fileURL, isFlatCommand: source.isFlatMarkdownCommands) else { continue }
                 let key = parsed.name.lowercased()
-                guard !seenNames.contains(key) else { continue }
-                seenNames.insert(key)
+                guard seenNames.insert(key).inserted else { continue }
 
                 let slash = "/" + parsed.name
                 items.append(CommandItem(
@@ -783,6 +869,7 @@ enum UniversalSkillScanner {
             return []
         }
         var results: [URL] = []
+        results.reserveCapacity(children.count)
         for child in children {
             if source.isFlatMarkdownCommands {
                 if child.pathExtension.lowercased() == "md" {
@@ -803,65 +890,86 @@ enum UniversalSkillScanner {
         let description: String
     }
 
-    private static func parseSkillOrCommandFile(_ url: URL, isFlatCommand: Bool) -> ParsedSkill? {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let lines = content.components(separatedBy: .newlines)
+    /// Reads ONLY the first 2KB of each SKILL.md (frontmatter only) instead of allocating entire 40KB+ files.
+    private static func parseSkillHeaderFast(_ url: URL, isFlatCommand: Bool) -> ParsedSkill? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 2048), !data.isEmpty,
+              let content = String(data: data, encoding: .utf8) ?? String(bytes: data, encoding: .utf8) else {
+            return nil
+        }
 
         var name = ""
         var description = ""
         var disableSlash = false
+        var lineIndex = 0
+        var inFrontmatter = false
+        var collectingMultilineDescription = false
 
-        if lines.first?.trimmingCharacters(in: .whitespaces) == "---" {
-            var collectingMultilineDescription = false
-            for idx in 1..<lines.count {
-                let rawLine = lines[idx]
-                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-                if trimmed == "---" { break }
-
-                if collectingMultilineDescription {
-                    if rawLine.hasPrefix("  ") || rawLine.hasPrefix("\t") || trimmed.isEmpty {
-                        if !trimmed.isEmpty {
-                            description += (description.isEmpty ? "" : " ") + trimmed
-                        }
-                        continue
-                    } else {
-                        collectingMultilineDescription = false
-                    }
+        content.enumerateLines { rawLine, stop in
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if lineIndex == 0 {
+                lineIndex += 1
+                if trimmed == "---" {
+                    inFrontmatter = true
+                } else if !isFlatCommand {
+                    stop = true
+                } else {
+                    stop = true
                 }
+                return
+            }
+            lineIndex += 1
 
-                if let colonIdx = trimmed.firstIndex(of: ":") {
-                    let key = trimmed[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
-                    let value = trimmed[trimmed.index(after: colonIdx)...]
-                        .trimmingCharacters(in: .whitespaces)
-                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            guard inFrontmatter else {
+                stop = true
+                return
+            }
+            if trimmed == "---" {
+                stop = true
+                return
+            }
 
-                    switch key {
-                    case "name":
-                        name = value
-                    case "description":
-                        if value == ">-" || value == ">" || value == "|-" || value == "|" || value.isEmpty {
-                            collectingMultilineDescription = true
-                        } else {
-                            description = value
-                        }
-                    case "disable-slash-command":
-                        disableSlash = (value.lowercased() == "true")
-                    default:
-                        break
+            if collectingMultilineDescription {
+                if rawLine.hasPrefix("  ") || rawLine.hasPrefix("\t") || trimmed.isEmpty {
+                    if !trimmed.isEmpty {
+                        description += (description.isEmpty ? "" : " ") + trimmed
                     }
+                    return
+                } else {
+                    collectingMultilineDescription = false
                 }
             }
-        } else if !isFlatCommand {
-            return nil
+
+            if let colonIdx = trimmed.firstIndex(of: ":") {
+                let key = trimmed[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+                let value = trimmed[trimmed.index(after: colonIdx)...]
+                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+
+                switch key {
+                case "name":
+                    name = value
+                case "description":
+                    if value == ">-" || value == ">" || value == "|-" || value == "|" || value.isEmpty {
+                        collectingMultilineDescription = true
+                    } else {
+                        description = value
+                    }
+                case "disable-slash-command":
+                    disableSlash = (value.lowercased() == "true")
+                default:
+                    break
+                }
+            }
         }
 
+        if !inFrontmatter && !isFlatCommand { return nil }
         if disableSlash { return nil }
         if name.isEmpty {
-            if isFlatCommand {
-                name = url.deletingPathExtension().lastPathComponent
-            } else {
-                name = url.deletingLastPathComponent().lastPathComponent
-            }
+            name = isFlatCommand
+                ? url.deletingPathExtension().lastPathComponent
+                : url.deletingLastPathComponent().lastPathComponent
         }
         return ParsedSkill(name: name, description: description)
     }

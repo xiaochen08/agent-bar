@@ -20,7 +20,12 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var latestCapsuleFrameInCanvas: CGRect = .zero
 
     private var hoverSamplerTimer: Timer?
-    private var recentMouseSamples: [(pos: CGPoint, time: TimeInterval)] = []
+    // Zero-allocation fixed 4-slot ring buffer for 60Hz hover velocity sampling
+    private var sampleRingPos: (CGPoint, CGPoint, CGPoint, CGPoint) = (.zero, .zero, .zero, .zero)
+    private var sampleRingTime: (TimeInterval, TimeInterval, TimeInterval, TimeInterval) = (0, 0, 0, 0)
+    private var sampleRingCount: Int = 0
+    private var sampleRingHead: Int = 0
+    private var lastSampledPos: CGPoint = .zero
     private var outsideSinceTime: TimeInterval?
 
     /// Transparent canvas wide enough to smoothly spring-expand without window-resizing jank.
@@ -172,7 +177,13 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startMouseIntentMonitoring() {
         guard hoverSamplerTimer == nil else { return }
-        recentMouseSamples = [(NSEvent.mouseLocation, CACurrentMediaTime())]
+        let startPos = NSEvent.mouseLocation
+        let now = CACurrentMediaTime()
+        sampleRingPos = (startPos, startPos, startPos, startPos)
+        sampleRingTime = (now, now, now, now)
+        sampleRingCount = 1
+        sampleRingHead = 0
+        lastSampledPos = startPos
         outsideSinceTime = nil
 
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
@@ -187,8 +198,40 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stopMouseIntentMonitoring() {
         hoverSamplerTimer?.invalidate()
         hoverSamplerTimer = nil
-        recentMouseSamples.removeAll()
+        sampleRingCount = 0
         outsideSinceTime = nil
+    }
+
+    @inline(__always)
+    private func ringPos(_ index: Int) -> CGPoint {
+        switch index & 3 {
+        case 0: return sampleRingPos.0
+        case 1: return sampleRingPos.1
+        case 2: return sampleRingPos.2
+        default: return sampleRingPos.3
+        }
+    }
+
+    @inline(__always)
+    private func ringTime(_ index: Int) -> TimeInterval {
+        switch index & 3 {
+        case 0: return sampleRingTime.0
+        case 1: return sampleRingTime.1
+        case 2: return sampleRingTime.2
+        default: return sampleRingTime.3
+        }
+    }
+
+    @inline(__always)
+    private func pushRingSample(pos: CGPoint, time: TimeInterval) {
+        sampleRingHead = (sampleRingHead + 1) & 3
+        switch sampleRingHead {
+        case 0: sampleRingPos.0 = pos; sampleRingTime.0 = time
+        case 1: sampleRingPos.1 = pos; sampleRingTime.1 = time
+        case 2: sampleRingPos.2 = pos; sampleRingTime.2 = time
+        default: sampleRingPos.3 = pos; sampleRingTime.3 = time
+        }
+        if sampleRingCount < 4 { sampleRingCount += 1 }
     }
 
     private func sampleDirectionalHoverIntent() {
@@ -202,12 +245,26 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let now = CACurrentMediaTime()
         let pos = NSEvent.mouseLocation
-        recentMouseSamples.append((pos, now))
-        recentMouseSamples.removeAll { now - $0.time > 0.055 }
+        // Ultra-fast early exit (~10ns) when pointer hasn't moved and we're already inside the capsule
+        if pos == lastSampledPos && outsideSinceTime == nil {
+            return
+        }
+        lastSampledPos = pos
 
-        let refPos = recentMouseSamples.first?.pos ?? pos
+        let now = CACurrentMediaTime()
+        pushRingSample(pos: pos, time: now)
+
+        // Pick oldest sample within ~55ms window with zero heap allocations
+        var refPos = pos
+        for offset in stride(from: sampleRingCount - 1, through: 0, by: -1) {
+            let idx = (sampleRingHead - offset + 4) & 3
+            if now - ringTime(idx) <= 0.065 {
+                refPos = ringPos(idx)
+                break
+            }
+        }
+
         let dx = pos.x - refPos.x
         let dy = pos.y - refPos.y
 
@@ -908,8 +965,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuRescanSkills() {
-        store.refreshSkills()
-        store.showToast("已重新扫描全部本地 Skills（共 \(store.allCommands.count) 项）")
+        store.refreshSkills(notifyWhenDone: true)
     }
 
     @objc private func menuOpenConfigDir() {

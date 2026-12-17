@@ -50,14 +50,14 @@ iconutil -c icns "$BUILD_DIR/AppIcon.iconset" -o "$RESOURCES_DIR/AppIcon.icns"
 rm -rf "$BUILD_DIR/AppIcon.iconset"
 
 if [ "$UNIVERSAL" -eq 1 ]; then
-  echo "==> Compiling Universal binary (arm64 + x86_64)..."
-  swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos13.0 "${FRAMEWORKS[@]}" "${SOURCES[@]}" -o "$BUILD_DIR/${APP_NAME}-arm64"
-  swiftc -O -swift-version 5 -parse-as-library -target x86_64-apple-macos13.0 "${FRAMEWORKS[@]}" "${SOURCES[@]}" -o "$BUILD_DIR/${APP_NAME}-x86_64"
+  echo "==> Compiling Universal binary with Whole-Module Optimization (arm64 + x86_64)..."
+  swiftc -O -whole-module-optimization -swift-version 5 -parse-as-library -target arm64-apple-macos13.0 "${FRAMEWORKS[@]}" "${SOURCES[@]}" -o "$BUILD_DIR/${APP_NAME}-arm64"
+  swiftc -O -whole-module-optimization -swift-version 5 -parse-as-library -target x86_64-apple-macos13.0 "${FRAMEWORKS[@]}" "${SOURCES[@]}" -o "$BUILD_DIR/${APP_NAME}-x86_64"
   lipo -create "$BUILD_DIR/${APP_NAME}-arm64" "$BUILD_DIR/${APP_NAME}-x86_64" -output "$MACOS_DIR/$APP_NAME"
   rm -f "$BUILD_DIR/${APP_NAME}-arm64" "$BUILD_DIR/${APP_NAME}-x86_64"
 else
-  echo "==> Compiling native Swift binary..."
-  swiftc -O -swift-version 5 -parse-as-library "${FRAMEWORKS[@]}" "${SOURCES[@]}" -o "$MACOS_DIR/$APP_NAME"
+  echo "==> Compiling native Swift binary with Whole-Module Optimization..."
+  swiftc -O -whole-module-optimization -swift-version 5 -parse-as-library "${FRAMEWORKS[@]}" "${SOURCES[@]}" -o "$MACOS_DIR/$APP_NAME"
 fi
 
 echo "==> Copying Info.plist (version: $VERSION)..."

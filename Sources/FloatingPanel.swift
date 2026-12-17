@@ -392,35 +392,47 @@ private struct VoiceActionPillView: View {
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
             } else {
-                // Active recording -> Living Gradient Animated Audio Waveform Pill
+                // Active recording -> GPU-accelerated Canvas (1 draw pass, zero SwiftUI tree diffing per frame)
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                     let t = context.date.timeIntervalSinceReferenceDate
-                    let phase = sin(t * 1.4) * 0.5 + 0.5
+                    Canvas(opaque: false, colorMode: .linear, rendersAsynchronously: true) { ctx, size in
+                        let phase = sin(t * 1.4) * 0.5 + 0.5
+                        let pillRect = CGRect(origin: .zero, size: size)
+                        let pillPath = Path(roundedRect: pillRect, cornerRadius: size.height * 0.5, style: .continuous)
 
-                    HStack(spacing: 2.6) {
-                        ForEach(0..<5, id: \.self) { idx in
+                        let gradient = Gradient(colors: [
+                            Color(red: 0.24 + phase * 0.14, green: 0.48, blue: 0.99),
+                            Color(red: 0.58, green: 0.34 + (1 - phase) * 0.12, blue: 0.98),
+                            Color(red: 0.92 - phase * 0.20, green: 0.32 + phase * 0.28, blue: 0.72 + phase * 0.24)
+                        ])
+                        ctx.fill(
+                            pillPath,
+                            with: .linearGradient(
+                                gradient,
+                                startPoint: CGPoint(x: 0, y: size.height * (0.2 + phase * 0.6)),
+                                endPoint: CGPoint(x: size.width, y: size.height * (0.8 - phase * 0.6))
+                            )
+                        )
+
+                        let barCount = 5
+                        let barWidth: CGFloat = 2.4
+                        let spacing: CGFloat = 2.6
+                        let totalWidth = CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * spacing
+                        let startX = (size.width - totalWidth) * 0.5
+
+                        for idx in 0..<barCount {
                             let h = animatedBarHeight(index: idx, time: t)
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.95))
-                                .frame(width: 2.4, height: h)
+                            let x = startX + CGFloat(idx) * (barWidth + spacing)
+                            let y = (size.height - h) * 0.5
+                            let barRect = CGRect(x: x, y: y, width: barWidth, height: h)
+                            ctx.fill(
+                                Path(roundedRect: barRect, cornerRadius: barWidth * 0.5),
+                                with: .color(.white.opacity(0.95))
+                            )
                         }
                     }
                     .frame(width: 48, height: 28)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 0.24 + phase * 0.14, green: 0.48, blue: 0.99),
-                                        Color(red: 0.58, green: 0.34 + (1 - phase) * 0.12, blue: 0.98),
-                                        Color(red: 0.92 - phase * 0.20, green: 0.32 + phase * 0.28, blue: 0.72 + phase * 0.24)
-                                    ],
-                                    startPoint: UnitPoint(x: 0.0, y: 0.2 + phase * 0.6),
-                                    endPoint: UnitPoint(x: 1.0, y: 0.8 - phase * 0.6)
-                                )
-                            )
-                            .shadow(color: Color(red: 0.52, green: 0.38, blue: 0.98).opacity(0.38), radius: 7, x: 0, y: 1.5)
-                    )
+                    .shadow(color: Color(red: 0.52, green: 0.38, blue: 0.98).opacity(0.38), radius: 7, x: 0, y: 1.5)
                 }
                 .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
@@ -551,11 +563,7 @@ struct FloatingBadgeView: View {
     }
 
     private var expandedTrayCommands: [CommandItem] {
-        let restingCmdIds = Set(store.restingSlots.compactMap { slot -> String? in
-            if case .command(let id) = slot { return id }
-            return nil
-        })
-        return store.pinnedCommands.filter { !restingCmdIds.contains($0.id) }
+        store.expandedTrayCommands
     }
 
     var body: some View {
@@ -831,6 +839,7 @@ struct FloatingBadgeView: View {
         .onHover { hovering in
             hoveredId = hovering ? hoverKey : (hoveredId == hoverKey ? nil : hoveredId)
             if hovering, case .paste = slot {
+                store.pollClipboardHistory()
                 store.refreshClipboardPreview()
             }
             if case .doubaoVoice = slot, store.isVoiceRecording, !hovering {
@@ -1194,16 +1203,7 @@ struct CommandPickerView: View {
     }
 
     private var filteredCommands: [CommandItem] {
-        store.allCommands.filter { item in
-            if let cat = selectedCategory, item.category != cat {
-                return false
-            }
-            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if q.isEmpty { return true }
-            return item.command.lowercased().contains(q)
-                || item.label.lowercased().contains(q)
-                || item.summary.lowercased().contains(q)
-        }
+        store.filterCommands(category: selectedCategory, query: searchText)
     }
 
     var body: some View {
@@ -1234,8 +1234,7 @@ struct CommandPickerView: View {
                 }
 
                 Button {
-                    store.refreshSkills()
-                    store.showToast("已刷新本地 Skills（\(store.allCommands.count) 项）")
+                    store.refreshSkills(notifyWhenDone: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .medium))
@@ -1349,7 +1348,7 @@ struct CommandPickerView: View {
                     selectedCategory = nil
                 }
                 ForEach(CommandCategory.allCases) { cat in
-                    let count = store.allCommands.filter { $0.category == cat }.count
+                    let count = store.categoryCounts[cat] ?? 0
                     categoryTab(title: cat.rawValue, count: count, selected: selectedCategory == cat) {
                         selectedCategory = cat
                     }

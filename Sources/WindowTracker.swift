@@ -2,21 +2,25 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-/// Universal active-window tracker supporting Antigravity, Codex, Claude, ChatGPT, Cursor,
-/// OpenCode, MiniMax Code, DeepSeek, Gemini, Doubao, IDEs, Terminals, Browsers, and any macOS app.
+/// Ultra-low-overhead, event-driven active-window tracker powered by macOS `AXObserver`.
+/// Replaces continuous 4Hz Mach IPC polling with 0-IPC idle operation and instant 0ms move/resize notifications.
 @MainActor
 final class WindowTracker {
     var onTargetFrameUpdated: ((CGRect?, String) -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
 
-    private var timer: Timer?
+    private var permissionPollTimer: Timer?
+    private var axObserver: AXObserver?
+    private var observedPid: pid_t = 0
+    private var observedAppElement: AXUIElement?
+    private var observedWindowElement: AXUIElement?
+
     private var lastReportedFrame: CGRect?
     private var lastReportedBundleId: String?
     private weak var store: CommandStore?
 
     private(set) var lastExternalApp: NSRunningApplication?
 
-    /// Built-in recognized AI Agent apps, coding IDEs, and terminals (used when VisibilityMode == .aiAndDevApps)
     private static let knownAIAndDevKeywords: [String] = [
         "antigravity", "codex", "claude", "chatgpt", "openai", "cursor", "windsurf",
         "opencode", "minimax", "deepseek", "gemini", "doubao", "豆包", "trae", "kiro",
@@ -27,20 +31,48 @@ final class WindowTracker {
 
     init(store: CommandStore) {
         self.store = store
-        setupObservers()
+        setupWorkspaceObservers()
     }
 
     deinit {
-        timer?.invalidate()
+        permissionPollTimer?.invalidate()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        if let observer = axObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
     }
 
     func start() {
         evaluateActiveApp(NSWorkspace.shared.frontmostApplication)
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        // Only poll AXIsProcessTrusted while untrusted; stop the timer completely once granted (0 idle wakeups!).
+        if !AXIsProcessTrusted() {
+            startPermissionWatcher()
+        }
+    }
+
+    private func startPermissionWatcher() {
+        permissionPollTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.tick()
+                self?.checkPermissionTransition()
+            }
+        }
+        timer.tolerance = 0.35
+        RunLoop.main.add(timer, forMode: .common)
+        permissionPollTimer = timer
+    }
+
+    private func checkPermissionTransition() {
+        guard let store else { return }
+        let trusted = AXIsProcessTrusted()
+        if store.hasAccessibilityPermission != trusted {
+            store.hasAccessibilityPermission = trusted
+            if trusted {
+                store.showToast("已获得辅助功能权限，可立即使用")
+                // Stop polling forever once trusted, and attach event-driven AXObserver immediately!
+                permissionPollTimer?.invalidate()
+                permissionPollTimer = nil
+                evaluateActiveApp(NSWorkspace.shared.frontmostApplication)
             }
         }
     }
@@ -79,7 +111,6 @@ final class WindowTracker {
         return .universal
     }
 
-    /// Re-activates the last external target app (used when returning focus after picking a command in the search panel).
     @discardableResult
     func activateTargetAppIfNeeded() -> Bool {
         if let front = NSWorkspace.shared.frontmostApplication, !isSelfApp(front) {
@@ -92,7 +123,6 @@ final class WindowTracker {
         return false
     }
 
-    /// Returns the focused window frame of the current target app in AppKit screen coordinates (origin bottom-left).
     func currentTargetWindowFrame() -> CGRect? {
         guard AXIsProcessTrusted() else { return nil }
         let targetApp: NSRunningApplication?
@@ -104,24 +134,118 @@ final class WindowTracker {
         guard let app = targetApp, !app.isTerminated else { return nil }
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        guard let window = focusedWindow(of: appElement) else { return nil }
+        return readAppKitFrame(of: window)
+    }
 
-        var windowRef: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef)
-        var targetWindow: AXUIElement?
+    // MARK: - Event-Driven AXObserver (Zero Idle Polling!)
 
-        if status == .success, let ref = windowRef {
-            targetWindow = (ref as! AXUIElement)
-        } else {
-            var windowsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-               let arr = windowsRef as? [AXUIElement],
-               let first = arr.first {
-                targetWindow = first
+    private func attachAXObserver(for app: NSRunningApplication?) {
+        guard AXIsProcessTrusted(), let app, !app.isTerminated, !isSelfApp(app) else {
+            detachAXObserver()
+            return
+        }
+
+        let pid = app.processIdentifier
+        if pid == observedPid, axObserver != nil {
+            rebindWindowNotificationsIfNeeded()
+            return
+        }
+
+        detachAXObserver()
+
+        var observer: AXObserver?
+        let callback: AXObserverCallback = { _, element, notification, refcon in
+            guard let refcon else { return }
+            let tracker = Unmanaged<WindowTracker>.fromOpaque(refcon).takeUnretainedValue()
+            let notifName = notification as String
+            Task { @MainActor in
+                tracker.handleAXNotification(notifName, element: element)
             }
         }
 
-        guard let window = targetWindow else { return nil }
+        guard AXObserverCreate(pid, callback, &observer) == .success, let obs = observer else {
+            return
+        }
 
+        let appElement = AXUIElementCreateApplication(pid)
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+
+        AXObserverAddNotification(obs, appElement, kAXFocusedWindowChangedNotification as CFString, selfPtr)
+        AXObserverAddNotification(obs, appElement, kAXMainWindowChangedNotification as CFString, selfPtr)
+        AXObserverAddNotification(obs, appElement, kAXWindowMovedNotification as CFString, selfPtr)
+        AXObserverAddNotification(obs, appElement, kAXWindowResizedNotification as CFString, selfPtr)
+
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+
+        axObserver = obs
+        observedPid = pid
+        observedAppElement = appElement
+        rebindWindowNotificationsIfNeeded()
+    }
+
+    private func rebindWindowNotificationsIfNeeded() {
+        guard let obs = axObserver, let appElement = observedAppElement else { return }
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+
+        if let oldWin = observedWindowElement {
+            AXObserverRemoveNotification(obs, oldWin, kAXMovedNotification as CFString)
+            AXObserverRemoveNotification(obs, oldWin, kAXResizedNotification as CFString)
+            observedWindowElement = nil
+        }
+
+        if let win = focusedWindow(of: appElement) {
+            AXObserverAddNotification(obs, win, kAXMovedNotification as CFString, selfPtr)
+            AXObserverAddNotification(obs, win, kAXResizedNotification as CFString, selfPtr)
+            observedWindowElement = win
+        }
+    }
+
+    private func detachAXObserver() {
+        if let obs = axObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        }
+        axObserver = nil
+        observedPid = 0
+        observedAppElement = nil
+        observedWindowElement = nil
+    }
+
+    private func handleAXNotification(_ notification: String, element: AXUIElement) {
+        guard let store, store.followActiveWindow, NSEvent.pressedMouseButtons == 0 else { return }
+
+        if notification == (kAXFocusedWindowChangedNotification as String)
+            || notification == (kAXMainWindowChangedNotification as String) {
+            rebindWindowNotificationsIfNeeded()
+        }
+
+        let targetWindow = observedWindowElement ?? element
+        let frame = readAppKitFrame(of: targetWindow) ?? currentTargetWindowFrame()
+        let bundleId = store.activeAppBundleId
+
+        if frame != lastReportedFrame || bundleId != lastReportedBundleId {
+            lastReportedFrame = frame
+            lastReportedBundleId = bundleId
+            onTargetFrameUpdated?(frame, bundleId)
+        }
+    }
+
+    private func focusedWindow(of appElement: AXUIElement) -> AXUIElement? {
+        var windowRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
+           let ref = windowRef {
+            return (ref as! AXUIElement)
+        }
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+           let arr = windowsRef as? [AXUIElement],
+           let first = arr.first {
+            return first
+        }
+        return nil
+    }
+
+    private func readAppKitFrame(of window: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
@@ -146,11 +270,20 @@ final class WindowTracker {
         return CGRect(x: axPos.x, y: nsY, width: axSize.width, height: axSize.height)
     }
 
-    private func setupObservers() {
-        NSWorkspace.shared.notificationCenter.addObserver(
+    // MARK: - Workspace Notifications
+
+    private func setupWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(
             self,
             selector: #selector(handleAppActivated(_:)),
             name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleAppTerminated(_:)),
+            name: NSWorkspace.didTerminateApplicationNotification,
             object: nil
         )
     }
@@ -158,6 +291,15 @@ final class WindowTracker {
     @objc private func handleAppActivated(_ notification: Notification) {
         let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         evaluateActiveApp(app)
+    }
+
+    @objc private func handleAppTerminated(_ notification: Notification) {
+        if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            KeyInjector.invalidateCache(forPid: app.processIdentifier)
+            if app.processIdentifier == observedPid {
+                detachAXObserver()
+            }
+        }
     }
 
     func evaluateActiveApp(_ app: NSRunningApplication?) {
@@ -183,43 +325,14 @@ final class WindowTracker {
         onVisibilityChanged?(shouldShow)
 
         if shouldShow {
+            attachAXObserver(for: activeTarget)
             let bundleId = store?.activeAppBundleId ?? "default"
             let frame = currentTargetWindowFrame()
             lastReportedFrame = frame
             lastReportedBundleId = bundleId
             onTargetFrameUpdated?(frame, bundleId)
-        }
-    }
-
-    private func tick() {
-        guard let store else { return }
-
-        // Keep Accessibility permission status fresh automatically
-        let trusted = AXIsProcessTrusted()
-        if store.hasAccessibilityPermission != trusted {
-            store.hasAccessibilityPermission = trusted
-            if trusted {
-                store.showToast("已获得辅助功能权限，可立即使用")
-            }
-        }
-
-        guard NSEvent.pressedMouseButtons == 0 else { return }
-        guard store.followActiveWindow else { return }
-
-        let activeTarget = isSelfApp(NSWorkspace.shared.frontmostApplication)
-            ? lastExternalApp
-            : NSWorkspace.shared.frontmostApplication
-
-        if store.visibilityMode == .aiAndDevApps && !isRecognizedAIOrDevApp(activeTarget) {
-            return
-        }
-
-        let bundleId = store.activeAppBundleId
-        let frame = currentTargetWindowFrame()
-        if frame != lastReportedFrame || bundleId != lastReportedBundleId {
-            lastReportedFrame = frame
-            lastReportedBundleId = bundleId
-            onTargetFrameUpdated?(frame, bundleId)
+        } else {
+            detachAXObserver()
         }
     }
 }

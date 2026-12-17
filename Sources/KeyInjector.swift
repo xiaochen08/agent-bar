@@ -25,7 +25,9 @@ enum KeyInjector {
             NSWorkspace.shared.open(url, configuration: config) { app, error in
                 if error != nil, let fallbackURL = URL(string: legacyURI) {
                     DispatchQueue.main.async {
-                        NSWorkspace.shared.open(fallbackURL, configuration: config)
+                        let fallbackConfig = NSWorkspace.OpenConfiguration()
+                        fallbackConfig.activates = true
+                        NSWorkspace.shared.open(fallbackURL, configuration: fallbackConfig)
                     }
                 } else {
                     DispatchQueue.main.async {

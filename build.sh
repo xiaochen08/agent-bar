@@ -64,7 +64,7 @@ cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS_DIR/Info.plist"
 
 echo "==> Ad-hoc code signing..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --force --deep --sign - --identifier "com.local.agy-command-bar" "$APP_BUNDLE"
 
 if [ "$PACKAGE_RELEASE" -eq 1 ]; then
   echo "==> Packaging GitHub Release ZIP & DMG..."
@@ -91,6 +91,8 @@ if [ "$INSTALL_TO_APPLICATIONS" -eq 1 ]; then
   echo "==> Installing to /Applications/${APP_NAME}.app..."
   rm -rf "/Applications/${APP_NAME}.app"
   cp -R "$APP_BUNDLE" "/Applications/${APP_NAME}.app"
+  # Remove local build copy so LaunchServices & TCC never confuse duplicate bundles
+  rm -rf "$APP_BUNDLE"
 fi
 
 echo "==> Done! App bundle built at:"

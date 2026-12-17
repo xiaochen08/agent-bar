@@ -601,6 +601,16 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkPerm.target = self
         menu.addItem(checkPerm)
 
+        if !KeyInjector.isAccessibilityTrusted() {
+            let resetPerm = NSMenuItem(
+                title: "清理旧权限缓存并重启授权…",
+                action: #selector(menuResetPermissionCacheAndRelaunch),
+                keyEquivalent: ""
+            )
+            resetPerm.target = self
+            menu.addItem(resetPerm)
+        }
+
         let launchAtLogin = NSMenuItem(
             title: "开机自动启动",
             action: #selector(menuToggleLaunchAtLogin),
@@ -736,6 +746,27 @@ final class AGYCommandBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuRequestPermission() {
         store.showToast("正在打开系统设置 → 辅助功能…", duration: 2.5)
         KeyInjector.requestAccessibilityPermission()
+    }
+
+    @objc private func menuResetPermissionCacheAndRelaunch() {
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.local.agy-command-bar"
+        let appPath = Bundle.main.bundlePath
+        let pid = ProcessInfo.processInfo.processIdentifier
+
+        let resetProc = Process()
+        resetProc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        resetProc.arguments = ["reset", "Accessibility", bundleId]
+        try? resetProc.run()
+        resetProc.waitUntilExit()
+
+        let relaunch = Process()
+        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        relaunch.arguments = [
+            "-c",
+            "while kill -0 \(pid) 2>/dev/null; do sleep 0.15; done; /usr/bin/open -n \"\(appPath)\""
+        ]
+        try? relaunch.run()
+        NSApp.terminate(nil)
     }
 
     @objc private func menuQuit() {

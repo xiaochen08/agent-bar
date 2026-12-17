@@ -130,6 +130,7 @@ struct PersistedConfig: Codable {
     var autoSend: Bool?
     var visibilityMode: VisibilityMode?
     var followActiveWindow: Bool?
+    var autoFocusChatInput: Bool?
     var expandDirection: ExpandDirection?
     var preferredProfile: AgentProfile?
     var whitelistedBundleIds: [String]?
@@ -163,6 +164,9 @@ final class CommandStore: ObservableObject {
         didSet { saveConfig() }
     }
     @Published var followActiveWindow: Bool = true {
+        didSet { saveConfig() }
+    }
+    @Published var autoFocusChatInput: Bool = true {
         didSet { saveConfig() }
     }
     @Published var expandDirection: ExpandDirection = .right {
@@ -494,6 +498,7 @@ final class CommandStore: ObservableObject {
             autoSend = false
             visibilityMode = .alwaysOn
             followActiveWindow = true
+            autoFocusChatInput = true
             expandDirection = .right
             preferredProfile = .auto
             whitelistedBundleIds = []
@@ -517,6 +522,7 @@ final class CommandStore: ObservableObject {
         autoSend = cfg.autoSend ?? false
         visibilityMode = cfg.visibilityMode ?? .alwaysOn
         followActiveWindow = cfg.followActiveWindow ?? true
+        autoFocusChatInput = cfg.autoFocusChatInput ?? true
         expandDirection = cfg.expandDirection ?? .right
         preferredProfile = cfg.preferredProfile ?? .auto
         whitelistedBundleIds = cfg.whitelistedBundleIds ?? []
@@ -537,6 +543,7 @@ final class CommandStore: ObservableObject {
             autoSend: autoSend,
             visibilityMode: visibilityMode,
             followActiveWindow: followActiveWindow,
+            autoFocusChatInput: autoFocusChatInput,
             expandDirection: expandDirection,
             preferredProfile: preferredProfile,
             whitelistedBundleIds: whitelistedBundleIds,

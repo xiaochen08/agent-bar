@@ -5,13 +5,22 @@ import Foundation
 
 @MainActor
 enum KeyInjector {
+    /// Optional hook provided by AgentBarApp to temporarily pass clicks through the floating panel
+    /// during synthetic click-to-focus so the click always lands squarely in the target chat box.
+    static var setPanelClickThrough: ((Bool) -> Void)?
+
+    /// Optional provider returning the floating panel's screen rect (AppKit coords) for fallback heuristics.
+    static var floatingCapsuleScreenRect: (() -> CGRect?)?
+
+    private static let terminalKeywords = [
+        "terminal", "iterm", "warp", "ghostty", "alacritty", "wezterm", "kitty", "hyper"
+    ]
+
     static func isAccessibilityTrusted() -> Bool {
         AXIsProcessTrusted()
     }
 
     static func requestAccessibilityPermission() {
-        // If not trusted, clear any stale ghost TCC entry (from older ad-hoc builds) first
-        // so System Settings won't display a stuck "ON" toggle that does nothing.
         if !AXIsProcessTrusted() {
             let bundleId = Bundle.main.bundleIdentifier ?? "com.local.agent-bar"
             let reset = Process()
@@ -25,7 +34,6 @@ enum KeyInjector {
         let options = [key: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
 
-        // macOS 13+ / Sequoia / Tahoe modern Privacy & Security extension URI (with legacy fallback)
         let primaryURI = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
         let legacyURI = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 
@@ -48,7 +56,6 @@ enum KeyInjector {
             }
         }
 
-        // Also explicitly bring System Settings to front after a brief beat (needed for LSUIElement accessory apps)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             if let settingsApp = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").first {
                 settingsApp.activate(options: [.activateAllWindows])
@@ -61,7 +68,322 @@ enum KeyInjector {
         }
     }
 
-    /// Snapshot and restore NSPasteboard string/items so inserting a command doesn't destroy the user's clipboard.
+    // MARK: - Smart Force-Focus Chat Input Box
+
+    enum FocusOutcome {
+        case alreadyFocused
+        case refocused
+        case unchanged
+    }
+
+    /// Ensures keyboard focus is inside the active app's chat input box before voice input,
+    /// slash-command insertion, paste, or copy.
+    static func ensureChatInputFocused(
+        targetApp: NSRunningApplication?,
+        enabled: Bool,
+        completion: @escaping (FocusOutcome) -> Void
+    ) {
+        guard enabled, isAccessibilityTrusted() else {
+            completion(.unchanged)
+            return
+        }
+
+        let app: NSRunningApplication?
+        if let provided = targetApp, !provided.isTerminated {
+            app = provided
+        } else {
+            let front = NSWorkspace.shared.frontmostApplication
+            app = (front?.bundleIdentifier == Bundle.main.bundleIdentifier) ? nil : front
+        }
+
+        guard let target = app else {
+            completion(.unchanged)
+            return
+        }
+
+        let needsActivate = (NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier)
+        if needsActivate {
+            target.activate(options: [])
+        }
+
+        let startDelay: TimeInterval = needsActivate ? 0.09 : 0.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + startDelay) {
+            let outcome = focusChatInputInApp(target)
+            let settleDelay: TimeInterval = (outcome == .refocused) ? 0.075 : 0.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay) {
+                completion(outcome)
+            }
+        }
+    }
+
+    private static func focusChatInputInApp(_ app: NSRunningApplication) -> FocusOutcome {
+        // Terminal apps accept input directly once the window is active
+        let bidLower = (app.bundleIdentifier ?? "").lowercased()
+        let nameLower = (app.localizedName ?? "").lowercased()
+        if terminalKeywords.contains(where: { bidLower.contains($0) || nameLower.contains($0) }) {
+            return .alreadyFocused
+        }
+
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+
+        // Enable Electron / Chromium accessibility tree on demand (Raycast / Wispr Flow technique)
+        AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+
+        // Layer 1: Check if an editable text input is ALREADY focused
+        if isEditableInputCurrentlyFocused(in: appElement) {
+            return .alreadyFocused
+        }
+
+        // Layer 2: Search focused window's AX hierarchy for the main bottom chat composer
+        guard let windowElement = focusedWindowElement(of: appElement),
+              let windowFrame = axFrame(of: windowElement) else {
+            return .unchanged
+        }
+
+        if let best = findBestChatInputCandidate(in: windowElement, windowFrame: windowFrame) {
+            // Try clean Accessibility focus first (no pointer movement needed)
+            _ = AXUIElementSetAttributeValue(best.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            if isEditableInputCurrentlyFocused(in: appElement) {
+                return .refocused
+            }
+
+            // Some Electron contenteditable/Lexical composers require a real DOM click to place the caret
+            let clickPoint = CGPoint(
+                x: best.frame.minX + min(best.frame.width * 0.5, max(36, best.frame.width - 40)),
+                y: best.frame.midY
+            )
+            syntheticFocusClick(atCGPoint: clickPoint)
+            return .refocused
+        }
+
+        // Layer 3: Smart fallback — if AgentBar is parked right above a custom canvas/webview composer
+        // that didn't expose AX children, gently click ~46pt directly beneath the floating bar inside the window.
+        if let capsuleAppKitRect = floatingCapsuleScreenRect?(),
+           let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height ?? NSScreen.screens.first?.frame.height {
+            let capsuleBottomCGY = primaryHeight - capsuleAppKitRect.minY
+            let fallbackPoint = CGPoint(
+                x: min(max(capsuleAppKitRect.midX + 60, windowFrame.minX + 80), windowFrame.maxX - 80),
+                y: capsuleBottomCGY + 46
+            )
+            // Only use fallback if it lands strictly inside the bottom half of the target window
+            let inBottomHalf = fallbackPoint.y >= windowFrame.minY + windowFrame.height * 0.50
+                && fallbackPoint.y <= windowFrame.maxY - 16
+                && fallbackPoint.x >= windowFrame.minX + 20
+                && fallbackPoint.x <= windowFrame.maxX - 20
+            if inBottomHalf {
+                syntheticFocusClick(atCGPoint: fallbackPoint)
+                return .refocused
+            }
+        }
+
+        return .unchanged
+    }
+
+    private struct AXInputCandidate {
+        let element: AXUIElement
+        let frame: CGRect // AX top-left coordinates
+        let score: Int
+    }
+
+    private static func isEditableInputCurrentlyFocused(in appElement: AXUIElement) -> Bool {
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let ref = focusedRef else {
+            return false
+        }
+        let el = ref as! AXUIElement
+        return isEditableElement(el)
+    }
+
+    private static func isEditableElement(_ el: AXUIElement) -> Bool {
+        let role = axString(el, kAXRoleAttribute) ?? ""
+        let subrole = axString(el, kAXSubroleAttribute) ?? ""
+
+        var valueSettable: DarwinBoolean = false
+        let hasSettableValue = (AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &valueSettable) == .success && valueSettable.boolValue)
+
+        var rangeSettable: DarwinBoolean = false
+        let hasSettableRange = (AXUIElementIsAttributeSettable(el, kAXSelectedTextRangeAttribute as CFString, &rangeSettable) == .success && rangeSettable.boolValue)
+
+        if role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" {
+            // Ensure it isn't a read-only static display text area
+            if hasSettableValue || hasSettableRange {
+                return true
+            }
+            // Some Chromium textareas report AXEditable or non-readonly
+            var editableRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, "AXEditable" as CFString, &editableRef) == .success,
+               let b = editableRef as? Bool, b {
+                return true
+            }
+            // In many Electron apps, AXTextArea in composer is editable even if AXValue isn't directly settable
+            if subrole != "AXSearchField" {
+                return role == "AXTextArea"
+            }
+        }
+
+        // ContentEditable divs in Electron/Chrome often have role AXGroup / AXWebArea with AXEditable == true
+        var editableRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, "AXEditable" as CFString, &editableRef) == .success,
+           let isEditable = editableRef as? Bool, isEditable {
+            return true
+        }
+
+        return false
+    }
+
+    private static func focusedWindowElement(of appElement: AXUIElement) -> AXUIElement? {
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+           let ref = winRef {
+            return (ref as! AXUIElement)
+        }
+        var winsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &winsRef) == .success,
+           let arr = winsRef as? [AXUIElement], let first = arr.first {
+            return first
+        }
+        return nil
+    }
+
+    /// Fast bounded BFS through the window's Accessibility tree (capped at 450 nodes / 35ms)
+    /// scoring candidates to pick the primary bottom chat composer rather than top search bars.
+    private static func findBestChatInputCandidate(in root: AXUIElement, windowFrame: CGRect) -> AXInputCandidate? {
+        var queue: [(AXUIElement, Int)] = [(root, 0)]
+        var head = 0
+        var visitedCount = 0
+        let maxNodes = 450
+        let maxDepth = 18
+        let deadline = CACurrentMediaTime() + 0.035
+
+        var best: AXInputCandidate? = nil
+
+        while head < queue.count && visitedCount < maxNodes && CACurrentMediaTime() < deadline {
+            let (node, depth) = queue[head]
+            head += 1
+            visitedCount += 1
+
+            let role = axString(node, kAXRoleAttribute) ?? ""
+            if isEditableElement(node), let frame = axFrame(of: node),
+               frame.width >= 90, frame.height >= 16,
+               frame.intersects(windowFrame) {
+                let score = scoreChatInputCandidate(node: node, role: role, frame: frame, windowFrame: windowFrame)
+                if best == nil || score > best!.score {
+                    best = AXInputCandidate(element: node, frame: frame, score: score)
+                }
+            }
+
+            if depth >= maxDepth { continue }
+
+            // Skip diving inside non-relevant leaf roles for speed
+            if role == "AXStaticText" || role == "AXImage" || role == "AXButton" || role == "AXMenuBar" || role == "AXToolbar" {
+                continue
+            }
+
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+
+        return best
+    }
+
+    private static func scoreChatInputCandidate(
+        node: AXUIElement,
+        role: String,
+        frame: CGRect,
+        windowFrame: CGRect
+    ) -> Int {
+        var score = 0
+        let subrole = axString(node, kAXSubroleAttribute) ?? ""
+        let placeholder = (axString(node, "AXPlaceholderValue") ?? "").lowercased()
+        let desc = (axString(node, kAXDescriptionAttribute) ?? "").lowercased()
+        let title = (axString(node, kAXTitleAttribute) ?? "").lowercased()
+        let meta = "\(placeholder) \(desc) \(title)"
+
+        // Multi-line text areas are strongly preferred over single-line fields
+        if role == "AXTextArea" { score += 55 }
+        else if role == "AXTextField" { score += 20 }
+        else { score += 35 } // contenteditable AXGroup
+
+        // Bottom-half preference (chat composers live near the bottom of the window)
+        let relY = (frame.midY - windowFrame.minY) / max(1, windowFrame.height)
+        if relY >= 0.60 { score += 50 }
+        else if relY >= 0.45 { score += 25 }
+        else if relY < 0.20 { score -= 40 } // Likely top URL/search bar
+
+        // Width preference (chat boxes are wide)
+        if frame.width >= 300 { score += 30 }
+        else if frame.width >= 180 { score += 15 }
+
+        // Exclude search/filter boxes
+        if subrole == "AXSearchField"
+            || meta.contains("search") || meta.contains("搜索")
+            || meta.contains("filter") || meta.contains("筛选")
+            || meta.contains("find") {
+            score -= 80
+        }
+
+        // Boost explicit chat/prompt placeholders
+        let chatHints = ["ask", "message", "prompt", "chat", "anything", "reply", "input", "type", "发送", "输入", "提问", "对话", "问"]
+        if chatHints.contains(where: { meta.contains($0) }) {
+            score += 35
+        }
+
+        return score
+    }
+
+    private static func axString(_ element: AXUIElement, _ attr: String) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    private static func axFrame(of element: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef, let sizeVal = sizeRef else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    /// Clicks the target chat box point (in CG top-left coordinates) while temporarily making AgentBar
+    /// click-through, then restores the user's mouse cursor immediately so it never jumps away.
+    private static func syntheticFocusClick(atCGPoint targetPoint: CGPoint) {
+        let savedCursor = CGEvent(source: nil)?.location
+        setPanelClickThrough?(true)
+
+        if let source = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState),
+           let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: targetPoint, mouseButton: .left),
+           let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: targetPoint, mouseButton: .left) {
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+
+        if let saved = savedCursor {
+            CGWarpMouseCursorPosition(saved)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            setPanelClickThrough?(false)
+        }
+    }
+
+    // MARK: - Clipboard Preservation
+
     private struct PasteboardSnapshot {
         let items: [[NSPasteboard.PasteboardType: Data]]
 
@@ -95,11 +417,13 @@ enum KeyInjector {
         }
     }
 
-    /// Inserts a slash command into the currently focused Antigravity input box using clipboard paste
-    /// (immune to Chinese IME conversion) and restores the previous clipboard afterwards.
+    // MARK: - Command & Clipboard Injection
+
     static func insertCommand(
         _ command: String,
         autoSend: Bool,
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
         ensureTargetAppActive: (() -> Bool)? = nil,
         completion: ((Bool, String) -> Void)? = nil
     ) {
@@ -109,38 +433,41 @@ enum KeyInjector {
         }
 
         let switchedApp = ensureTargetAppActive?() ?? false
-        let initialDelay: TimeInterval = switchedApp ? 0.12 : 0.02
+        let initialDelay: TimeInterval = switchedApp ? 0.11 : 0.01
 
         DispatchQueue.main.asyncAfter(deadline: .now() + initialDelay) {
-            let pb = NSPasteboard.general
-            let snapshot = PasteboardSnapshot.capture(from: pb)
+            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                let pb = NSPasteboard.general
+                let snapshot = PasteboardSnapshot.capture(from: pb)
 
-            let textToInsert = autoSend ? command : (command.hasSuffix(" ") ? command : command + " ")
-            pb.clearContents()
-            pb.setString(textToInsert, forType: .string)
-            let tempChangeCount = pb.changeCount
+                let textToInsert = autoSend ? command : (command.hasSuffix(" ") ? command : command + " ")
+                pb.clearContents()
+                pb.setString(textToInsert, forType: .string)
+                let tempChangeCount = pb.changeCount
 
-            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+                postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
 
-            if autoSend {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
-                    postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
+                if autoSend {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                        postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
+                    }
                 }
-            }
 
-            let restoreDelay: TimeInterval = autoSend ? 0.32 : 0.22
-            DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
-                if pb.changeCount == tempChangeCount {
-                    snapshot.restore(to: pb)
+                let restoreDelay: TimeInterval = autoSend ? 0.32 : 0.22
+                DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
+                    if pb.changeCount == tempChangeCount {
+                        snapshot.restore(to: pb)
+                    }
+                    completion?(true, autoSend ? "已发送 \(command)" : "已填入 \(command)")
                 }
-                completion?(true, autoSend ? "已发送 \(command)" : "已填入 \(command)")
             }
         }
     }
 
-    /// Selects all text in the currently focused chat box and copies it to the system clipboard.
     static func copyInputBoxContent(
         selectAllFirst: Bool = true,
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
         completion: @escaping (Bool, String) -> Void
     ) {
         guard isAccessibilityTrusted() else {
@@ -148,71 +475,86 @@ enum KeyInjector {
             return
         }
 
-        let pb = NSPasteboard.general
-        let beforeCount = pb.changeCount
-
-        if selectAllFirst {
-            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
-        }
-
-        let copyDelay: TimeInterval = selectAllFirst ? 0.05 : 0.01
-        DispatchQueue.main.asyncAfter(deadline: .now() + copyDelay) {
-            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
+        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus && selectAllFirst) { _ in
+            let pb = NSPasteboard.general
+            let beforeCount = pb.changeCount
 
             if selectAllFirst {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
-                    // Deselect cleanly to end of text so typing won't overwrite the draft
-                    postKeyCombo(keyCode: CGKeyCode(kVK_RightArrow), flags: [])
-                }
+                postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
             }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
-                if pb.changeCount != beforeCount, let text = pb.string(forType: .string), !text.isEmpty {
-                    completion(true, "已复制 \(text.count) 字")
-                } else {
-                    completion(false, "输入框为空或未聚焦")
+            let copyDelay: TimeInterval = selectAllFirst ? 0.05 : 0.01
+            DispatchQueue.main.asyncAfter(deadline: .now() + copyDelay) {
+                postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_C), flags: .maskCommand)
+
+                if selectAllFirst {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                        postKeyCombo(keyCode: CGKeyCode(kVK_RightArrow), flags: [])
+                    }
+                }
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                    if pb.changeCount != beforeCount, let text = pb.string(forType: .string), !text.isEmpty {
+                        completion(true, "已复制 \(text.count) 字")
+                    } else {
+                        completion(false, "输入框为空或未聚焦")
+                    }
                 }
             }
         }
     }
 
-    /// Cuts all content from the currently focused chat box.
-    static func cutInputBoxContent(completion: @escaping (Bool, String) -> Void) {
+    static func cutInputBoxContent(
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
         guard isAccessibilityTrusted() else {
             completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
-        let pb = NSPasteboard.general
-        let beforeCount = pb.changeCount
+        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+            let pb = NSPasteboard.general
+            let beforeCount = pb.changeCount
 
-        postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_X), flags: .maskCommand)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
-                if pb.changeCount != beforeCount, let text = pb.string(forType: .string), !text.isEmpty {
-                    completion(true, "已剪切 \(text.count) 字")
-                } else {
-                    completion(false, "输入框为空或未聚焦")
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_X), flags: .maskCommand)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                    if pb.changeCount != beforeCount, let text = pb.string(forType: .string), !text.isEmpty {
+                        completion(true, "已剪切 \(text.count) 字")
+                    } else {
+                        completion(false, "输入框为空或未聚焦")
+                    }
                 }
             }
         }
     }
 
-    /// Clears all content in the currently focused chat box.
-    static func clearInputBoxContent(completion: @escaping (Bool, String) -> Void) {
+    static func clearInputBoxContent(
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
         guard isAccessibilityTrusted() else {
             completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
-        postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            postKeyCombo(keyCode: CGKeyCode(kVK_Delete), flags: [])
-            completion(true, "已清空输入框")
+        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_A), flags: .maskCommand)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                postKeyCombo(keyCode: CGKeyCode(kVK_Delete), flags: [])
+                completion(true, "已清空输入框")
+            }
         }
     }
 
-    /// Pastes the current system clipboard into the currently focused chat box (optionally sending immediately).
-    static func pasteIntoInputBox(autoSend: Bool = false, completion: @escaping (Bool, String) -> Void) {
+    static func pasteIntoInputBox(
+        autoSend: Bool = false,
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
         guard isAccessibilityTrusted() else {
             completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
@@ -225,39 +567,52 @@ enum KeyInjector {
             return
         }
 
-        postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+            postKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
 
-        if autoSend {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
-                postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
-                completion(true, "已粘贴并发送")
+            if autoSend {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
+                    postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
+                    completion(true, "已粘贴并发送")
+                }
+            } else if let str = pb.string(forType: .string), !str.isEmpty {
+                completion(true, "已粘贴 \(str.count) 字")
+            } else {
+                completion(true, "已粘贴剪贴板内容")
             }
-        } else if let str = pb.string(forType: .string), !str.isEmpty {
-            completion(true, "已粘贴 \(str.count) 字")
-        } else {
-            completion(true, "已粘贴剪贴板内容")
         }
     }
 
-    /// Triggers Doubao Voice Input by synthesizing a realistic hardware double-tap of Right Option (kVK_RightOption = 0x3D).
-    static func triggerDoubaoVoice(completion: @escaping (Bool, String) -> Void) {
+    /// Force-focuses the chat input box (if not focused yet), then synthesizes hardware double-tap Right Option
+    /// to launch Doubao Voice Input so spoken text is guaranteed to enter the dialog box.
+    static func triggerDoubaoVoice(
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
+        completion: @escaping (Bool, String) -> Void
+    ) {
         guard isAccessibilityTrusted() else {
             completion(false, "未获得辅助功能权限，请点左侧橙色 ! 授权")
             return
         }
 
-        let singleRightOptionTap = {
-            postRightOptionFlag(pressed: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-                postRightOptionFlag(pressed: false)
+        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
+            let singleRightOptionTap = {
+                postRightOptionFlag(pressed: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                    postRightOptionFlag(pressed: false)
+                }
             }
-        }
 
-        singleRightOptionTap()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
             singleRightOptionTap()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                completion(true, "已触发豆包语音 (双击右 ⌥)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
+                singleRightOptionTap()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    if outcome == .refocused {
+                        completion(true, "已聚焦对话框 · 豆包语音已启动")
+                    } else {
+                        completion(true, "已触发豆包语音 (双击右 ⌥)")
+                    }
+                }
             }
         }
     }
@@ -269,7 +624,6 @@ enum KeyInjector {
         }
         event.type = .flagsChanged
         if pressed {
-            // Exact macOS HID flags for Right Option: NX_ALTERNATEMASK (0x00080000) | NX_DEVICERALTKEYMASK (0x00000040)
             event.flags = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x00000040)
         } else {
             event.flags = []

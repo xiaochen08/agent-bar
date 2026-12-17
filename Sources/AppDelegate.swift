@@ -39,6 +39,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater = GitHubUpdater(store: store)
         tracker = WindowTracker(store: store)
         setupBarPanel()
+        setupKeyInjectorHooks()
         setupStatusBarMenu()
         setupTrackerCallbacks()
         setupDirectionalHoverHooks()
@@ -344,6 +345,22 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.saveBadgeOffset(CGPoint(x: dx, y: dy), for: store.activeAppBundleId)
     }
 
+    private func setupKeyInjectorHooks() {
+        KeyInjector.setPanelClickThrough = { [weak self] passThrough in
+            self?.barPanel.ignoresMouseEvents = passThrough
+        }
+        KeyInjector.floatingCapsuleScreenRect = { [weak self] in
+            guard let self, self.latestCapsuleFrameInCanvas.width > 10 else { return nil }
+            let appKitLocalY = self.canvasSize.height - self.latestCapsuleFrameInCanvas.maxY
+            return CGRect(
+                x: self.barPanel.frame.minX + self.latestCapsuleFrameInCanvas.minX,
+                y: self.barPanel.frame.minY + appKitLocalY,
+                width: self.latestCapsuleFrameInCanvas.width,
+                height: self.latestCapsuleFrameInCanvas.height
+            )
+        }
+    }
+
     // MARK: - Actions
 
     private func runCommand(_ item: CommandItem, overrideAutoSend: Bool?) {
@@ -354,6 +371,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KeyInjector.insertCommand(
             item.command,
             autoSend: shouldSend,
+            targetApp: tracker.lastExternalApp,
+            autoFocus: store.autoFocusChatInput,
             ensureTargetAppActive: { [weak self] in
                 guard let self else { return false }
                 return wasPickerOpen ? self.tracker.activateTargetAppIfNeeded() : false
@@ -366,7 +385,11 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleCopy(selectAll: Bool) {
         closePicker()
-        KeyInjector.copyInputBoxContent(selectAllFirst: selectAll) { [weak self] ok, msg in
+        KeyInjector.copyInputBoxContent(
+            selectAllFirst: selectAll,
+            targetApp: tracker.lastExternalApp,
+            autoFocus: store.autoFocusChatInput
+        ) { [weak self] ok, msg in
             self?.store.refreshClipboardPreview()
             self?.store.showToast(msg, isWarning: !ok)
         }
@@ -374,7 +397,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleCutAll() {
         closePicker()
-        KeyInjector.cutInputBoxContent { [weak self] ok, msg in
+        KeyInjector.cutInputBoxContent(
+            targetApp: tracker.lastExternalApp,
+            autoFocus: store.autoFocusChatInput
+        ) { [weak self] ok, msg in
             self?.store.refreshClipboardPreview()
             self?.store.showToast(msg, isWarning: !ok)
         }
@@ -382,21 +408,31 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleClearInput() {
         closePicker()
-        KeyInjector.clearInputBoxContent { [weak self] ok, msg in
+        KeyInjector.clearInputBoxContent(
+            targetApp: tracker.lastExternalApp,
+            autoFocus: store.autoFocusChatInput
+        ) { [weak self] ok, msg in
             self?.store.showToast(msg, isWarning: !ok)
         }
     }
 
     private func handlePaste(autoSend: Bool) {
         closePicker()
-        KeyInjector.pasteIntoInputBox(autoSend: autoSend) { [weak self] ok, msg in
+        KeyInjector.pasteIntoInputBox(
+            autoSend: autoSend,
+            targetApp: tracker.lastExternalApp,
+            autoFocus: store.autoFocusChatInput
+        ) { [weak self] ok, msg in
             self?.store.showToast(msg, isWarning: !ok)
         }
     }
 
     private func handleDoubaoVoice() {
         closePicker()
-        KeyInjector.triggerDoubaoVoice { [weak self] ok, msg in
+        KeyInjector.triggerDoubaoVoice(
+            targetApp: tracker.lastExternalApp,
+            autoFocus: store.autoFocusChatInput
+        ) { [weak self] ok, msg in
             self?.store.showToast(msg, isWarning: !ok)
         }
     }
@@ -606,6 +642,15 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         followWin.target = self
         menu.addItem(followWin)
 
+        let autoFocusItem = NSMenuItem(
+            title: "语音 / 输入前自动强制聚焦对话框",
+            action: #selector(menuToggleAutoFocus),
+            keyEquivalent: ""
+        )
+        autoFocusItem.state = store.autoFocusChatInput ? .on : .off
+        autoFocusItem.target = self
+        menu.addItem(autoFocusItem)
+
         let resetPos = NSMenuItem(
             title: "重置「\(store.activeAppName)」角标位置",
             action: #selector(menuResetPosition),
@@ -780,6 +825,11 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if store.followActiveWindow {
             repositionBar(for: tracker.currentTargetWindowFrame(), bundleId: store.activeAppBundleId)
         }
+    }
+
+    @objc private func menuToggleAutoFocus() {
+        store.autoFocusChatInput.toggle()
+        store.showToast(store.autoFocusChatInput ? "已开启：语音/输入前自动聚焦对话框" : "已关闭：自动聚焦对话框")
     }
 
     @objc private func menuResetPosition() {

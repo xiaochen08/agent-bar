@@ -719,14 +719,25 @@ enum KeyInjector {
 
     private static let doubaoImeBundleId = "com.bytedance.inputmethod.doubaoime"
     private static let doubaoImeSourceId = "com.bytedance.inputmethod.doubaoime.pinyin"
+    private static let voiceLogQueue = DispatchQueue(label: "com.local.agent-bar.voice-log", qos: .utility)
+
+    /// Ephemeral hidden key panel used only as a fallback to wake macOS `imklaunchagent`
+    /// when `DoubaoIme` is stopped (`pid == 0`) and the frontmost app did not trigger a TSM session.
+    private final class IMKWakePanel: NSPanel {
+        override var canBecomeKey: Bool { true }
+        override var canBecomeMain: Bool { false }
+    }
 
     /// Closed-loop, macOS-native InputMethodKit Doubao Voice launcher:
-    ///   - NEVER launches DoubaoIme.app via NSWorkspace.openApplication (which creates a broken orphan process
-    ///     disconnected from macOS imklaunchagent!). Instead, always lets macOS imklaunchagent spawn/bind
-    ///     DoubaoIme cleanly via TISSelectInputSource(com.bytedance.inputmethod.doubaoime.pinyin).
-    ///   - Tier 0 (Fast Path): Ensure DoubaoIme is running & selected via TIS -> focus chat box -> Right Option x2 -> verify up to 0.90s.
-    ///   - Tier 1 (Clean IMK Respawn): If Doubao truly failed to appear after 0.90s (zombie/stale EventTap),
-    ///     switch to ABC -> terminate stale DoubaoIme -> focus chat box -> select Doubao via TIS (imklaunchagent respawns it cleanly!) -> retry & verify up to 1.0s.
+    ///   - NEVER launches DoubaoIme.app via NSWorkspace.openApplication (which creates a deaf orphan process
+    ///     disconnected from macOS imklaunchagent).
+    ///   - NEVER kills a running DoubaoIme process on the first miss! Uses human-cadence Right Option x2
+    ///     (55ms hold, 195ms press-to-press — safely above Doubao's `interval-too-small` debounce guard),
+    ///     followed by a non-destructive TSM wake + retry (230ms cadence), and ONLY respawns if both fail
+    ///     or `forceRestartService == true`.
+    ///   - When DoubaoIme is not running (`pid == 0`), wakes macOS `imklaunchagent` properly via:
+    ///     Layer A (focus target chat box + TIS select + harmless RightArrow TSM wake) and
+    ///     Layer B (brief offscreen Cocoa KeyPanel NSTextField TSM activation fallback).
     static func triggerDoubaoVoice(
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
@@ -739,47 +750,77 @@ enum KeyInjector {
             return
         }
 
+        let postEventOK = CGPreflightPostEventAccess()
+        if !postEventOK {
+            _ = CGRequestPostEventAccess()
+        }
+
         voiceLaunchGeneration &+= 1
         let gen = voiceLaunchGeneration
         let isStale = { voiceLaunchGeneration != gen }
 
-        logVoice("triggerDoubaoVoice start (forceRestart=\(forceRestartService), existingPid=\(runningDoubaoImeApp()?.processIdentifier ?? 0), tisDoubao=\(isDoubaoInputSourceActive()))")
+        let frontBid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"
+        let targetBid = targetApp?.bundleIdentifier ?? "nil"
+        let tisId = currentInputSourceID() ?? "nil"
+        let existingPid = runningDoubaoImeApp()?.processIdentifier ?? 0
+        logVoice("triggerDoubaoVoice start (forceRestart=\(forceRestartService), existingPid=\(existingPid), tis=\(tisId), postEvent=\(postEventOK), front=\(frontBid), target=\(targetBid))")
 
-        func runNativeIMKRespawn(reasonToast: String) {
+        func runNativeIMKRespawn(killExisting: Bool, reasonToast: String) {
             guard !isStale() else { return }
             lastHealthyDoubaoPid = 0
             lastHealthyDoubaoTime = 0
             onProgress?(reasonToast)
-            logVoice("runNativeIMKRespawn: \(reasonToast)")
+            logVoice("runNativeIMKRespawn start (killExisting=\(killExisting), reason=\(reasonToast))")
 
-            respawnDoubaoViaIMK(targetApp: targetApp, autoFocus: autoFocus) { ready in
+            respawnDoubaoViaIMK(
+                killExisting: killExisting,
+                targetApp: targetApp,
+                autoFocus: autoFocus,
+                generation: gen
+            ) { ready, wakeSource in
                 guard !isStale() else { return }
-                guard ready else {
-                    logVoice("runNativeIMKRespawn FAILED: DoubaoIme did not respawn via imklaunchagent")
-                    completion(false, "豆包输入法未能拉起，请在系统设置→键盘→输入法中确认已添加豆包输入法")
+                let newPid = runningDoubaoImeApp()?.processIdentifier ?? 0
+                guard ready, newPid != 0 else {
+                    logVoice("runNativeIMKRespawn FAILED (wakeSource=\(wakeSource), tis=\(currentInputSourceID() ?? "nil"))")
+                    completion(false, "豆包输入法未能拉起，请在输入框按一下键盘唤醒豆包或检查系统输入法设置")
                     return
                 }
-                logVoice("runNativeIMKRespawn ready (newPid=\(runningDoubaoImeApp()?.processIdentifier ?? 0)), sending Right Option x2")
-                sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 1.0) { appeared in
+                logVoice("runNativeIMKRespawn ready (newPid=\(newPid), wakeSource=\(wakeSource)), sending Right Option x2")
+                sendRightOptionDoubleTapAndVerify(generation: gen, tapHold: 0.055, pressInterval: 0.195, timeout: 1.05) { appeared in
                     guard !isStale() else { return }
-                    logVoice("runNativeIMKRespawn verify appeared=\(appeared)")
+                    logVoice("runNativeIMKRespawn verify appeared=\(appeared) (pid=\(newPid), winSummary=\(doubaoWindowsDebugSummary()))")
                     if appeared {
-                        completion(true, "已重启豆包输入法并拉起语音")
+                        completion(true, killExisting ? "已重启豆包输入法并拉起语音" : "豆包语音已启动 · 再次点击即可发送")
                     } else {
-                        completion(false, "豆包输入法已就绪但语音未弹出，请确认豆包快捷键为双击右 ⌥")
+                        // One more gentle retry after extra warm-up beat (freshly spawned DoubaoIme can take ~1s to init ASR monitor)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            guard !isStale() else { return }
+                            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                                guard !isStale() else { return }
+                                sendRightOptionDoubleTapAndVerify(generation: gen, tapHold: 0.060, pressInterval: 0.230, timeout: 1.05) { appeared2 in
+                                    guard !isStale() else { return }
+                                    logVoice("runNativeIMKRespawn retry2 appeared=\(appeared2) (pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0))")
+                                    if appeared2 {
+                                        completion(true, "豆包语音已启动 · 再次点击即可发送")
+                                    } else {
+                                        completion(false, "豆包输入法已就绪但语音未弹出，请确认豆包快捷键为双击右 ⌥")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
         if forceRestartService {
-            runNativeIMKRespawn(reasonToast: "正在通过系统输入法服务重启豆包…")
+            runNativeIMKRespawn(killExisting: true, reasonToast: "正在通过系统输入法服务重启豆包…")
             return
         }
 
-        // If DoubaoIme is not running at all, wake it cleanly via macOS imklaunchagent (TISSelectInputSource)
+        // If DoubaoIme is not running at all, wake it cleanly via imklaunchagent without killing anything
         if runningDoubaoImeApp() == nil {
-            runNativeIMKRespawn(reasonToast: "正在拉起豆包输入法服务…")
+            runNativeIMKRespawn(killExisting: false, reasonToast: "正在拉起豆包输入法服务…")
             return
         }
 
@@ -787,7 +828,8 @@ enum KeyInjector {
         ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
             guard !isStale() else { return }
             let switchedSource = selectDoubaoInputSourceIfNeeded()
-            let bindDelay: TimeInterval = switchedSource ? 0.16 : 0.05
+            let bindDelay: TimeInterval = switchedSource ? 0.18 : 0.06
+            logVoice("Fast path focus=\(outcome) switchedSource=\(switchedSource) tis=\(currentInputSourceID() ?? "nil")")
 
             DispatchQueue.main.asyncAfter(deadline: .now() + bindDelay) {
                 guard !isStale() else { return }
@@ -798,9 +840,11 @@ enum KeyInjector {
                     return
                 }
 
-                sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 0.90) { appeared in
+                // Attempt 1: Human-cadence Right Option x2 (55ms hold, 195ms press-to-press)
+                sendRightOptionDoubleTapAndVerify(generation: gen, tapHold: 0.055, pressInterval: 0.195, timeout: 0.85) { appeared in
                     guard !isStale() else { return }
-                    logVoice("Fast path verify appeared=\(appeared) (pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0))")
+                    let pidNow = runningDoubaoImeApp()?.processIdentifier ?? 0
+                    logVoice("Fast path attempt1 appeared=\(appeared) (pid=\(pidNow), winSummary=\(doubaoWindowsDebugSummary()))")
                     if appeared {
                         if outcome == .refocused {
                             completion(true, "已聚焦对话框 · 正在语音输入")
@@ -810,30 +854,62 @@ enum KeyInjector {
                         return
                     }
 
-                    // Overlay did not appear within 0.90s -> clean macOS IMK respawn (ABC -> terminate -> focus -> select Doubao)
-                    runNativeIMKRespawn(reasonToast: "豆包未响应，正在自动重置输入法并重试…")
+                    // Attempt 2 (NON-DESTRUCTIVE): Never kill DoubaoIme on first miss!
+                    // Re-focus chat box + send harmless RightArrow to bind IMKInputController, then retry with 230ms cadence.
+                    onProgress?("正在重新绑定输入框并唤醒豆包语音…")
+                    ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome2 in
+                        guard !isStale() else { return }
+                        _ = selectDoubaoInputSourceIfNeeded()
+                        postHarmlessTSMWakeKey()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                            guard !isStale() else { return }
+                            sendRightOptionDoubleTapAndVerify(generation: gen, tapHold: 0.060, pressInterval: 0.230, timeout: 0.95) { appeared2 in
+                                guard !isStale() else { return }
+                                logVoice("Fast path attempt2 appeared=\(appeared2) (focus2=\(outcome2), pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0), winSummary=\(doubaoWindowsDebugSummary()))")
+                                if appeared2 {
+                                    completion(true, "豆包语音已启动 · 再次点击即可发送")
+                                    return
+                                }
+
+                                // Tier 2: Both attempts failed -> true zombie recovery via IMK respawn
+                                runNativeIMKRespawn(killExisting: true, reasonToast: "豆包未响应，正在自动重置输入法并重试…")
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    private static func sendRightOptionDoubleTapAndVerify(
-        generation: Int,
-        timeout: TimeInterval,
-        completion: @escaping (Bool) -> Void
+    private static func postRightOptionDoubleTap(
+        generation: Int? = nil,
+        tapHold: TimeInterval = 0.055,
+        pressInterval: TimeInterval = 0.195,
+        onSecondTapSent: (() -> Void)? = nil
     ) {
         let singleTap = {
             postRightOptionFlag(pressed: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + tapHold) {
                 postRightOptionFlag(pressed: false)
             }
         }
 
         singleTap()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
-            guard voiceLaunchGeneration == generation else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + pressInterval) {
+            if let gen = generation, voiceLaunchGeneration != gen { return }
             singleTap()
+            onSecondTapSent?()
+        }
+    }
 
+    private static func sendRightOptionDoubleTapAndVerify(
+        generation: Int,
+        tapHold: TimeInterval = 0.055,
+        pressInterval: TimeInterval = 0.195,
+        timeout: TimeInterval,
+        completion: @escaping (Bool) -> Void
+    ) {
+        postRightOptionDoubleTap(generation: generation, tapHold: tapHold, pressInterval: pressInterval) {
             let deadline = CACurrentMediaTime() + timeout
             @MainActor func checkOverlay() {
                 guard voiceLaunchGeneration == generation else { return }
@@ -850,7 +926,7 @@ enum KeyInjector {
                 }
             }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + tapHold + 0.07) {
                 checkOverlay()
             }
         }
@@ -895,15 +971,7 @@ enum KeyInjector {
         if overlayActive {
             // Brief 120ms tail buffer so clicking Send right at the end of a sentence doesn't clip the last word
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                let singleRightOptionTap = {
-                    postRightOptionFlag(pressed: true)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-                        postRightOptionFlag(pressed: false)
-                    }
-                }
-                singleRightOptionTap()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
-                    singleRightOptionTap()
+                postRightOptionDoubleTap(tapHold: 0.055, pressInterval: 0.195) {
                     // Wait until Doubao's voice bar actually disappears (cloud ASR finished committing)
                     waitForDoubaoOverlayToClose(deadline: CACurrentMediaTime() + 1.8) {
                         beginSettleAndSend(true)
@@ -1042,16 +1110,7 @@ enum KeyInjector {
     /// Cancels active Doubao voice recording without sending the message.
     static func cancelDoubaoVoiceOnly() {
         guard isAccessibilityTrusted(), isDoubaoVoiceOverlayVisible() else { return }
-        let singleRightOptionTap = {
-            postRightOptionFlag(pressed: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-                postRightOptionFlag(pressed: false)
-            }
-        }
-        singleRightOptionTap()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
-            singleRightOptionTap()
-        }
+        postRightOptionDoubleTap(tapHold: 0.055, pressInterval: 0.195)
     }
 
     /// Detects whether DoubaoIme currently has a visible floating voice dictation bar on screen.
@@ -1115,58 +1174,154 @@ enum KeyInjector {
         return ok
     }
 
-    /// Properly restarts/spawns DoubaoIme via macOS imklaunchagent:
-    /// 1) Switch to ASCII (ABC)
-    /// 2) Terminate stale DoubaoIme (if any) and wait until exited
-    /// 3) Focus the target chat input box
-    /// 4) Select DoubaoIme via TISSelectInputSource -> macOS imklaunchagent spawns a fresh properly-bound server!
-    /// 5) Wait until the fresh DoubaoIme process finishes launching + warm-up beat.
+    /// Properly wakes or respawns DoubaoIme via macOS `imklaunchagent` using TWO real TSM activation layers:
+    ///   - Layer A: Focus target chat box -> select DoubaoIme via TIS -> send harmless RightArrow key to force
+    ///     the frontmost app's TSMDocument to connect to `imklaunchagent` and spawn DoubaoIme cleanly.
+    ///   - Layer B (Fallback if frontmost app didn't trigger TSM, e.g. terminal/canvas): Briefly open an
+    ///     invisible 1x1 Cocoa KeyPanel with an NSTextField inside AgentBar, focus it with DoubaoIme selected,
+    ///     send a harmless RightArrow so AppKit's real NSTextInputContext wakes `imklaunchagent`, then restore focus.
     private static func respawnDoubaoViaIMK(
+        killExisting: Bool,
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
-        completion: @escaping (Bool) -> Void
+        generation: Int,
+        completion: @escaping (Bool, String) -> Void
     ) {
         guard let doubaoSource = findDoubaoTISInputSource() else {
-            completion(false)
+            completion(false, "no-tis-source")
             return
         }
 
-        // Step 1: Switch away to ASCII first so macOS releases the old IMK session cleanly
-        if let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
-            TISSelectInputSource(ascii)
+        let isStale = { voiceLaunchGeneration != generation }
+
+        let finishWithWarmup: (String) -> Void = { wakeSource in
+            guard !isStale() else { return }
+            // Give freshly spawned DoubaoIme 650ms to initialize its IMK controller & ASR shortcut monitor
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                guard !isStale() else { return }
+                ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                    guard !isStale() else { return }
+                    _ = selectDoubaoInputSourceIfNeeded()
+                    completion(true, wakeSource)
+                }
+            }
         }
 
-        let existing = runningDoubaoImeApp()
-        let proceedAfterStop = {
-            // Step 3: Focus target chat box BEFORE selecting Doubao so imklaunchagent binds directly to it
-            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
-                // Step 4: Select Doubao via TIS -> macOS imklaunchagent spawns & registers DoubaoIme properly!
-                TISSelectInputSource(doubaoSource)
+        let runLayerBCocoaPanelWake: () -> Void = {
+            guard !isStale() else { return }
+            logVoice("respawnDoubaoViaIMK: Layer A did not spawn DoubaoIme, trying Layer B Cocoa KeyPanel TSM wake")
 
-                // Step 5: Wait for imklaunchagent-spawned DoubaoIme process to finish launching
-                waitForDoubaoImeReady(deadline: CACurrentMediaTime() + 2.6) { ready in
-                    if ready {
-                        // Give DoubaoIme's IMK controller & Right-Option hotkey listener 420ms to initialize
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
-                            completion(true)
+            let panel = IMKWakePanel(
+                contentRect: NSRect(x: -4000, y: -4000, width: 80, height: 28),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            panel.level = .floating
+            panel.alphaValue = 0.01
+            panel.isReleasedWhenClosed = false
+
+            let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 80, height: 28))
+            panel.contentView = textField
+
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(textField)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                guard !isStale() else {
+                    panel.orderOut(nil)
+                    return
+                }
+                if let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
+                    TISSelectInputSource(ascii)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    guard !isStale() else {
+                        panel.orderOut(nil)
+                        return
+                    }
+                    TISSelectInputSource(doubaoSource)
+                    if let ctx = NSTextInputContext.current {
+                        ctx.selectedKeyboardInputSource = doubaoImeSourceId
+                        ctx.activate()
+                    }
+                    postHarmlessTSMWakeKey()
+
+                    waitForDoubaoImeReady(deadline: CACurrentMediaTime() + 1.8) { ready in
+                        panel.orderOut(nil)
+                        if let target = targetApp, !target.isTerminated {
+                            target.activate(options: [])
                         }
-                    } else {
-                        completion(false)
+                        guard !isStale() else { return }
+                        if ready {
+                            finishWithWarmup("layerB-cocoa-tsm")
+                        } else {
+                            completion(false, "layerB-timeout")
+                        }
                     }
                 }
             }
         }
 
-        if let stale = existing {
+        let proceedAfterStop = {
+            guard !isStale() else { return }
+            // Layer A: Focus target chat box -> select Doubao via TIS -> harmless RightArrow to trigger TSM/imklaunchagent
+            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
+                guard !isStale() else { return }
+                let selStatus = TISSelectInputSource(doubaoSource)
+                logVoice("respawnDoubaoViaIMK Layer A: focus=\(outcome), TISSelectStatus=\(selStatus)")
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                    guard !isStale() else { return }
+                    postHarmlessTSMWakeKey()
+
+                    waitForDoubaoImeReady(deadline: CACurrentMediaTime() + 1.4) { ready in
+                        guard !isStale() else { return }
+                        if ready {
+                            finishWithWarmup("layerA-target-tsm")
+                        } else {
+                            runLayerBCocoaPanelWake()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 1: Switch away to ASCII first so macOS releases any stuck IMK session cleanly
+        if let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
+            TISSelectInputSource(ascii)
+        }
+
+        if killExisting, let stale = runningDoubaoImeApp() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                guard !isStale() else { return }
                 stale.terminate()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    if !stale.isTerminated {
+                let killDeadline = CACurrentMediaTime() + 0.75
+                var didForce = false
+                @MainActor func waitTerminated() {
+                    guard !isStale() else { return }
+                    if stale.isTerminated || runningDoubaoImeApp() == nil {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            proceedAfterStop()
+                        }
+                        return
+                    }
+                    let now = CACurrentMediaTime()
+                    if !didForce && now >= killDeadline - 0.35 {
+                        didForce = true
                         stale.forceTerminate()
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                    if now >= killDeadline {
                         proceedAfterStop()
+                        return
                     }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        waitTerminated()
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                    waitTerminated()
                 }
             }
         } else {
@@ -1174,6 +1329,42 @@ enum KeyInjector {
                 proceedAfterStop()
             }
         }
+    }
+
+    /// Sends a zero-side-effect `RightArrow` key press so the focused text field's TSMDocument
+    /// triggers macOS `imklaunchagent` to spawn/bind the active Input Method without modifying text.
+    private static func postHarmlessTSMWakeKey() {
+        postKeyCombo(keyCode: CGKeyCode(kVK_RightArrow), flags: [])
+    }
+
+    private static func currentInputSourceID() -> String? {
+        guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let ptr = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID) else {
+            return nil
+        }
+        return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+    }
+
+    private static func doubaoWindowsDebugSummary() -> String {
+        let pids = Set(
+            NSRunningApplication.runningApplications(withBundleIdentifier: doubaoImeBundleId)
+                .filter { !$0.isTerminated }
+                .map { $0.processIdentifier }
+        )
+        guard !pids.isEmpty else { return "no-pid" }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return "no-list"
+        }
+        var parts: [String] = []
+        for w in list {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            let bounds = w[kCGWindowBounds as String] as? [String: CGFloat]
+            let bw = Int(bounds?["Width"] ?? 0)
+            let bh = Int(bounds?["Height"] ?? 0)
+            parts.append("\(bw)x\(bh)@a\(String(format: "%.1f", alpha))")
+        }
+        return parts.isEmpty ? "0-onscreen" : parts.joined(separator: ",")
     }
 
     private static func waitForDoubaoImeReady(deadline: TimeInterval, completion: @escaping (Bool) -> Void) {
@@ -1195,14 +1386,14 @@ enum KeyInjector {
             .appendingPathComponent(".config/agent-bar/voice.log")
         let ts = ISO8601DateFormatter().string(from: Date())
         let line = "[\(ts)] \(message)\n"
-        DispatchQueue.global(qos: .utility).async {
+        voiceLogQueue.async {
             let dir = logURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             var existing = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
             existing.append(line)
-            let lines = existing.components(separatedBy: .newlines)
-            if lines.count > 60 {
-                existing = lines.suffix(50).joined(separator: "\n") + "\n"
+            let lines = existing.components(separatedBy: .newlines).filter { !$0.isEmpty }
+            if lines.count > 80 {
+                existing = lines.suffix(60).joined(separator: "\n") + "\n"
             }
             try? existing.write(to: logURL, atomically: true, encoding: .utf8)
         }
@@ -1273,6 +1464,7 @@ enum KeyInjector {
             return
         }
         event.type = .flagsChanged
+        event.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
         if pressed {
             event.flags = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x00000040)
         } else {

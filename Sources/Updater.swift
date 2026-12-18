@@ -368,7 +368,9 @@ final class GitHubUpdater: ObservableObject {
         if mv "$NEW_APP" "$TARGET_APP"; then
           rm -rf "$BACKUP"
           /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-          if /usr/bin/codesign -dv "$TARGET_APP" 2>&1 | grep -q "Signature=adhoc"; then
+          if /usr/bin/security find-identity -v -p codesigning 2>/dev/null | grep -q '"AgentBarSign"'; then
+            /usr/bin/codesign --force --deep --sign "AgentBarSign" --identifier "com.local.agent-bar" "$TARGET_APP" 2>/dev/null || true
+          elif /usr/bin/codesign -dv "$TARGET_APP" 2>&1 | grep -q "Signature=adhoc"; then
             /usr/bin/tccutil reset Accessibility com.local.agent-bar 2>/dev/null || true
           fi
           /usr/bin/open -n "$TARGET_APP"

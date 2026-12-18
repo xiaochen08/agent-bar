@@ -329,11 +329,10 @@ final class BadgeUIState: ObservableObject {
         guard isExpanded, !isLockedOpen, !isPickerOpen, !isPromptDrawerOpen, !isContextMenuOpen else { return }
 
         let targetFireTime = Date().addingTimeInterval(delay)
-        if !allowShorterOverride, let existing = scheduledCollapseFireTime, existing <= targetFireTime {
-            return
-        }
-        if allowShorterOverride, let existing = scheduledCollapseFireTime, existing <= targetFireTime {
-            return
+        if let existing = scheduledCollapseFireTime {
+            if !allowShorterOverride || existing <= targetFireTime {
+                return
+            }
         }
 
         collapseWorkItem?.cancel()
@@ -634,6 +633,7 @@ struct FloatingBadgeView: View {
     let onDoubaoVoiceStart: (Bool) -> Void
     let onDoubaoVoiceFinishAndSend: () -> Void
     let onDoubaoVoiceCancelOnly: () -> Void
+    let onOpenDoubaoSettings: () -> Void
     let onTogglePromptDrawer: () -> Void
     let onTogglePicker: () -> Void
     let onRequestAccessibility: () -> Void
@@ -1089,6 +1089,9 @@ struct FloatingBadgeView: View {
                 Button("重启豆包输入法服务并拉起语音（修复卡死/无设置界面）") {
                     allowVoiceSendHover = false
                     onDoubaoVoiceStart(true)
+                }
+                Button("打开豆包语音设置（推荐开启「全局语音输入」）…") {
+                    onOpenDoubaoSettings()
                 }
                 Divider()
             }

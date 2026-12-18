@@ -32,6 +32,12 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastSampledPos: CGPoint = .zero
     private var outsideSinceTime: TimeInterval?
 
+    // Live Doubao voice-overlay state sync (runs ONLY while `store.isVoiceRecording == true`, 0% idle CPU)
+    private var voiceStateSyncTimer: Timer?
+    private var voiceOverlaySeenInSession: Bool = false
+    private var voiceOverlayMissingStreak: Int = 0
+    private var voiceSessionActivatedTime: TimeInterval = 0
+
     /// Transparent canvas wide enough to smoothly spring-expand without window-resizing jank.
     /// Pixels outside the rendered capsule are 100% click-through via ClickThroughHostingView.
     private let canvasSize = CGSize(width: 760, height: 96)
@@ -108,6 +114,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             },
             onDoubaoVoiceCancelOnly: { [weak self] in
                 self?.handleDoubaoVoiceCancelOnly()
+            },
+            onOpenDoubaoSettings: {
+                KeyInjector.openDoubaoSettingsApp()
             },
             onTogglePromptDrawer: { [weak self] in
                 self?.togglePromptDrawer()
@@ -722,7 +731,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         ) { [weak self] ok, msg in
             guard let self else { return }
-            if !ok {
+            if ok {
+                self.startVoiceOverlayStateSync()
+            } else {
+                self.stopVoiceOverlayStateSync()
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
                     self.store.isVoiceRecording = false
                 }
@@ -734,6 +746,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleDoubaoVoiceFinishAndSend() {
         guard !store.isVoiceFinalizing else { return }
         KeyInjector.cancelPendingVoiceLaunch()
+        stopVoiceOverlayStateSync()
         closePicker()
         withAnimation(.spring(response: 0.26, dampingFraction: 0.76)) {
             store.isVoiceRecording = false
@@ -756,6 +769,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleDoubaoVoiceCancelOnly() {
         KeyInjector.cancelPendingVoiceLaunch()
+        stopVoiceOverlayStateSync()
         closePicker()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
             store.isVoiceRecording = false
@@ -763,6 +777,54 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         KeyInjector.cancelDoubaoVoiceOnly()
         store.showToast("已退出语音态")
+    }
+
+    /// Watches Doubao's actual floating dictation window ONLY while `store.isVoiceRecording == true`.
+    /// If the user exits Doubao externally (Esc / Right Option x2 / close button / VAD silence auto-close),
+    /// automatically resets `store.isVoiceRecording = false` so the button never gets stuck in Send mode!
+    private func startVoiceOverlayStateSync() {
+        stopVoiceOverlayStateSync()
+        voiceOverlaySeenInSession = KeyInjector.isDoubaoVoiceOverlayVisible()
+        voiceOverlayMissingStreak = 0
+        voiceSessionActivatedTime = CACurrentMediaTime()
+
+        let timer = Timer(timeInterval: 0.40, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollVoiceOverlayLiveness()
+            }
+        }
+        timer.tolerance = 0.12
+        RunLoop.main.add(timer, forMode: .common)
+        voiceStateSyncTimer = timer
+    }
+
+    private func stopVoiceOverlayStateSync() {
+        voiceStateSyncTimer?.invalidate()
+        voiceStateSyncTimer = nil
+        voiceOverlayMissingStreak = 0
+    }
+
+    private func pollVoiceOverlayLiveness() {
+        guard store.isVoiceRecording, !store.isVoiceFinalizing else {
+            stopVoiceOverlayStateSync()
+            return
+        }
+        if KeyInjector.isDoubaoVoiceOverlayVisible() {
+            voiceOverlaySeenInSession = true
+            voiceOverlayMissingStreak = 0
+            return
+        }
+        // Grace period right after launch before treating missing overlay as closed
+        let elapsed = CACurrentMediaTime() - voiceSessionActivatedTime
+        guard voiceOverlaySeenInSession || elapsed > 1.6 else { return }
+
+        voiceOverlayMissingStreak += 1
+        if voiceOverlayMissingStreak >= 2 {
+            stopVoiceOverlayStateSync()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                store.isVoiceRecording = false
+            }
+        }
     }
 
     // MARK: - Dedicated "固定提示词" Floating Drawer (Click-to-Expand)
@@ -1082,6 +1144,17 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openConfig.target = self
         menu.addItem(openConfig)
 
+        let doubaoCfg = KeyInjector.readDoubaoUserConfig()
+        let openDoubaoSettings = NSMenuItem(
+            title: doubaoCfg.isGlobalShortcutEnabled
+                ? "打开豆包输入法设置（全局语音已开启 ✓）…"
+                : "打开豆包输入法设置（建议开启「全局语音输入」）…",
+            action: #selector(menuOpenDoubaoSettings),
+            keyEquivalent: ""
+        )
+        openDoubaoSettings.target = self
+        menu.addItem(openDoubaoSettings)
+
         let checkPerm = NSMenuItem(
             title: KeyInjector.isAccessibilityTrusted() ? "辅助功能权限：已授权 ✓" : "授予辅助功能权限…",
             action: #selector(menuRequestPermission),
@@ -1258,6 +1331,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .appendingPathComponent(".config/agent-bar", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dir)
+    }
+
+    @objc private func menuOpenDoubaoSettings() {
+        KeyInjector.openDoubaoSettingsApp()
     }
 
     @objc private func menuRequestPermission() {

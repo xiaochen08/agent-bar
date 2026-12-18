@@ -68,9 +68,7 @@ final class WindowTracker {
         if store.hasAccessibilityPermission != trusted {
             store.hasAccessibilityPermission = trusted
             if trusted {
-                if !CGPreflightPostEventAccess() {
-                    _ = CGRequestPostEventAccess()
-                }
+                KeyInjector.handleAccessibilityJustGranted()
                 store.showToast("已获得辅助功能权限，可立即使用")
                 // Stop polling forever once trusted, and attach event-driven AXObserver immediately!
                 permissionPollTimer?.invalidate()

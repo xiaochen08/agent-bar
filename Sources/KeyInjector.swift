@@ -21,9 +21,45 @@ enum KeyInjector {
     private static var lastHealthyDoubaoPid: pid_t = 0
     private static var lastHealthyDoubaoTime: TimeInterval = 0
     private static var voiceLaunchGeneration: Int = 0
+    private static var didAttemptPostGrantRelaunch: Bool = false
+
+    // Overlapping clipboard-injection guard: preserves the user's TRUE original clipboard across rapid clicks
+    private static var activeOriginalClipboardSnapshot: PasteboardSnapshot? = nil
+    private static var clipboardRestoreGeneration: Int = 0
+
+    // Dedicated real-time HID event queue (immune to main-thread SwiftUI animation / AX IPC jitter!)
+    private static let hidPosterQueue = DispatchQueue(
+        label: "com.local.agent-bar.hid-poster",
+        qos: .userInteractive
+    )
 
     static func cancelPendingVoiceLaunch() {
         voiceLaunchGeneration &+= 1
+    }
+
+    /// Called by WindowTracker right when `AXIsProcessTrusted()` transitions from `false -> true`.
+    /// On macOS 15/26, a process launched *before* Accessibility was granted can still have `PostEvent`
+    /// cached as denied by WindowServer until it reconnects via relaunch.
+    static func handleAccessibilityJustGranted() {
+        if CGPreflightPostEventAccess() {
+            return
+        }
+        _ = CGRequestPostEventAccess()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard AXIsProcessTrusted(), !CGPreflightPostEventAccess(), !didAttemptPostGrantRelaunch else { return }
+            didAttemptPostGrantRelaunch = true
+            logVoice("Accessibility granted but CGPreflightPostEventAccess==false -> seamless self-relaunch to bind HID PostEvent")
+            let appPath = Bundle.main.bundlePath
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let relaunch = Process()
+            relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+            relaunch.arguments = [
+                "-c",
+                "while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done; /usr/bin/open -n \"\(appPath)\""
+            ]
+            try? relaunch.run()
+            NSApp.terminate(nil)
+        }
     }
 
     static func invalidateCache(forPid pid: pid_t) {
@@ -99,11 +135,15 @@ enum KeyInjector {
         case unchanged
     }
 
-    /// Ensures keyboard focus is inside the active app's chat input box before voice input,
-    /// slash-command insertion, paste, or copy.
+    /// Ensures keyboard focus (and optionally an active Cocoa `NSTextInputContext` / `IMKInputController` session)
+    /// is inside the active app's chat input box before voice input, slash-command insertion, paste, or copy.
+    /// - Parameter forceClickForIMK: When `true` (used by Doubao Voice when Doubao's global shortcut is disabled),
+    ///   performs a selection-preserving real synthetic click even if DOM `AXFocused` was already true, because
+    ///   Electron/Chromium often fails to activate `NSTextInputContext` (`IMKServer`) on AX-only focus or TIS switches!
     static func ensureChatInputFocused(
         targetApp: NSRunningApplication?,
         enabled: Bool,
+        forceClickForIMK: Bool = false,
         completion: @escaping (FocusOutcome) -> Void
     ) {
         guard enabled, isAccessibilityTrusted() else {
@@ -129,17 +169,17 @@ enum KeyInjector {
             target.activate(options: [])
         }
 
-        let startDelay: TimeInterval = needsActivate ? 0.06 : 0.0
+        let startDelay: TimeInterval = needsActivate ? 0.065 : 0.0
         DispatchQueue.main.asyncAfter(deadline: .now() + startDelay) {
-            let outcome = focusChatInputInApp(target)
-            let settleDelay: TimeInterval = (outcome == .refocused) ? 0.045 : 0.0
+            let outcome = focusChatInputInApp(target, forceClickForIMK: forceClickForIMK)
+            let settleDelay: TimeInterval = (outcome == .refocused || forceClickForIMK) ? 0.055 : 0.0
             DispatchQueue.main.asyncAfter(deadline: .now() + settleDelay) {
                 completion(outcome)
             }
         }
     }
 
-    private static func focusChatInputInApp(_ app: NSRunningApplication) -> FocusOutcome {
+    private static func focusChatInputInApp(_ app: NSRunningApplication, forceClickForIMK: Bool = false) -> FocusOutcome {
         let bidLower = (app.bundleIdentifier ?? "").lowercased()
         let nameLower = (app.localizedName ?? "").lowercased()
         if terminalKeywords.contains(where: { bidLower.contains($0) || nameLower.contains($0) }) {
@@ -156,7 +196,11 @@ enum KeyInjector {
         }
 
         // Layer 1 (O(1)): Already focused on an editable input
-        if isEditableInputCurrentlyFocused(in: appElement) {
+        if let focusedEl = currentlyFocusedEditableElement(in: appElement) {
+            if forceClickForIMK, let frame = axFrame(of: focusedEl), frame.width >= 60, frame.height >= 14 {
+                clickElementPreservingSelection(focusedEl, frame: frame)
+                return .refocused
+            }
             return .alreadyFocused
         }
 
@@ -166,20 +210,17 @@ enum KeyInjector {
         }
 
         // Layer 1.5 (O(1) Cache Hit -> < 0.2ms, skips 450-node BFS completely!):
-        // Try the previously located chat input AXUIElement for this PID if it's still valid & visible in windowFrame.
         if let cachedElement = cachedChatInputByPid[pid],
            let cachedFrame = axFrame(of: cachedElement),
            cachedFrame.width >= 90, cachedFrame.height >= 16,
            cachedFrame.intersects(windowFrame) {
-            _ = AXUIElementSetAttributeValue(cachedElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            if isEditableInputCurrentlyFocused(in: appElement) {
-                return .refocused
+            if !forceClickForIMK {
+                _ = AXUIElementSetAttributeValue(cachedElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if currentlyFocusedEditableElement(in: appElement) != nil {
+                    return .refocused
+                }
             }
-            let clickPoint = CGPoint(
-                x: cachedFrame.minX + min(cachedFrame.width * 0.5, max(36, cachedFrame.width - 40)),
-                y: cachedFrame.midY
-            )
-            syntheticFocusClick(atCGPoint: clickPoint)
+            clickElementPreservingSelection(cachedElement, frame: cachedFrame)
             return .refocused
         } else {
             cachedChatInputByPid.removeValue(forKey: pid)
@@ -189,16 +230,14 @@ enum KeyInjector {
         if let best = findBestChatInputCandidate(in: windowElement, windowFrame: windowFrame) {
             cachedChatInputByPid[pid] = best.element
 
-            _ = AXUIElementSetAttributeValue(best.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            if isEditableInputCurrentlyFocused(in: appElement) {
-                return .refocused
+            if !forceClickForIMK {
+                _ = AXUIElementSetAttributeValue(best.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                if currentlyFocusedEditableElement(in: appElement) != nil {
+                    return .refocused
+                }
             }
 
-            let clickPoint = CGPoint(
-                x: best.frame.minX + min(best.frame.width * 0.5, max(36, best.frame.width - 40)),
-                y: best.frame.midY
-            )
-            syntheticFocusClick(atCGPoint: clickPoint)
+            clickElementPreservingSelection(best.element, frame: best.frame)
             return .refocused
         }
 
@@ -211,7 +250,6 @@ enum KeyInjector {
                 x: min(max(capsuleAppKitRect.midX + 60, windowFrame.minX + 80), windowFrame.maxX - 80),
                 y: capsuleBottomCGY + 46
             )
-            // Only use fallback if it lands strictly inside the bottom half of the target window
             let inBottomHalf = fallbackPoint.y >= windowFrame.minY + windowFrame.height * 0.50
                 && fallbackPoint.y <= windowFrame.maxY - 16
                 && fallbackPoint.x >= windowFrame.minX + 20
@@ -225,20 +263,38 @@ enum KeyInjector {
         return .unchanged
     }
 
+    /// Clicks a safe bottom-left typing spot inside `frame` (so multi-line drafts don't jump to middle lines),
+    /// while snapshotting & restoring `kAXSelectedTextRangeAttribute` if the user had an explicit caret/selection!
+    private static func clickElementPreservingSelection(_ element: AXUIElement, frame: CGRect) {
+        var savedRangeRef: CFTypeRef?
+        let hadRange = (AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &savedRangeRef) == .success)
+
+        // Aim near bottom-left typing baseline (clamped safely inside padding) instead of midY
+        let safeX = frame.minX + min(48, max(18, frame.width * 0.25))
+        let safeY = frame.maxY - min(16, max(8, frame.height * 0.32))
+        syntheticFocusClick(atCGPoint: CGPoint(x: safeX, y: safeY))
+
+        if hadRange, let rangeVal = savedRangeRef {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+                _ = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, rangeVal)
+            }
+        }
+    }
+
     private struct AXInputCandidate {
         let element: AXUIElement
         let frame: CGRect // AX top-left coordinates
         let score: Int
     }
 
-    private static func isEditableInputCurrentlyFocused(in appElement: AXUIElement) -> Bool {
+    private static func currentlyFocusedEditableElement(in appElement: AXUIElement) -> AXUIElement? {
         var focusedRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
               let ref = focusedRef else {
-            return false
+            return nil
         }
         let el = ref as! AXUIElement
-        return isEditableElement(el)
+        return isEditableElement(el) ? el : nil
     }
 
     private static func isEditableElement(_ el: AXUIElement) -> Bool {
@@ -412,20 +468,26 @@ enum KeyInjector {
     }
 
     /// Clicks the target chat box point (in CG top-left coordinates) while temporarily making AgentBar
-    /// click-through, then restores the user's mouse cursor immediately so it never jumps away.
+    /// click-through, then restores the user's mouse cursor immediately with zero 250ms warp suppression lag!
     private static func syntheticFocusClick(atCGPoint targetPoint: CGPoint) {
         let savedCursor = CGEvent(source: nil)?.location
         setPanelClickThrough?(true)
 
-        if let source = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState),
-           let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: targetPoint, mouseButton: .left),
-           let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: targetPoint, mouseButton: .left) {
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+        if let source = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState) {
+            // Eliminate macOS default 250ms hardware mouse suppression after CGWarpMouseCursorPosition!
+            source.localEventsSuppressionInterval = 0.0
+            if let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: targetPoint, mouseButton: .left),
+               let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: targetPoint, mouseButton: .left) {
+                down.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
+                up.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
         }
 
         if let saved = savedCursor {
             CGWarpMouseCursorPosition(saved)
+            CGAssociateMouseAndMouseCursorPosition(1)
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
@@ -507,7 +569,11 @@ enum KeyInjector {
             ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
                 let pb = NSPasteboard.general
                 setInternalClipboardGuard?(true)
-                let snapshot = PasteboardSnapshot.capture(from: pb)
+                if activeOriginalClipboardSnapshot == nil {
+                    activeOriginalClipboardSnapshot = PasteboardSnapshot.capture(from: pb)
+                }
+                clipboardRestoreGeneration &+= 1
+                let myGen = clipboardRestoreGeneration
 
                 let textToInsert: String
                 if autoSend {
@@ -532,10 +598,13 @@ enum KeyInjector {
 
                 let restoreDelay: TimeInterval = autoSend ? 0.34 : 0.24
                 DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
-                    if pb.changeCount == tempChangeCount {
-                        snapshot.restore(to: pb)
+                    if myGen == clipboardRestoreGeneration {
+                        if pb.changeCount == tempChangeCount, let snap = activeOriginalClipboardSnapshot {
+                            snap.restore(to: pb)
+                        }
+                        activeOriginalClipboardSnapshot = nil
+                        setInternalClipboardGuard?(false)
                     }
-                    setInternalClipboardGuard?(false)
 
                     if let clipLen = embeddedClipCount {
                         let action = autoSend ? "已发送" : "已填入"
@@ -564,7 +633,11 @@ enum KeyInjector {
         ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
             let pb = NSPasteboard.general
             setInternalClipboardGuard?(true)
-            let snapshot = PasteboardSnapshot.capture(from: pb)
+            if activeOriginalClipboardSnapshot == nil {
+                activeOriginalClipboardSnapshot = PasteboardSnapshot.capture(from: pb)
+            }
+            clipboardRestoreGeneration &+= 1
+            let myGen = clipboardRestoreGeneration
 
             pb.clearContents()
             pb.setString(text, forType: .string)
@@ -580,10 +653,13 @@ enum KeyInjector {
 
             let restoreDelay: TimeInterval = autoSend ? 0.34 : 0.24
             DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
-                if pb.changeCount == tempChangeCount {
-                    snapshot.restore(to: pb)
+                if myGen == clipboardRestoreGeneration {
+                    if pb.changeCount == tempChangeCount, let snap = activeOriginalClipboardSnapshot {
+                        snap.restore(to: pb)
+                    }
+                    activeOriginalClipboardSnapshot = nil
+                    setInternalClipboardGuard?(false)
                 }
-                setInternalClipboardGuard?(false)
                 completion(true, autoSend ? "已发送历史记录 (\(text.count) 字)" : "已填入历史记录 (\(text.count) 字)")
             }
         }
@@ -728,16 +804,130 @@ enum KeyInjector {
         override var canBecomeMain: Bool { false }
     }
 
-    /// Closed-loop, macOS-native InputMethodKit Doubao Voice launcher:
-    ///   - NEVER launches DoubaoIme.app via NSWorkspace.openApplication (which creates a deaf orphan process
-    ///     disconnected from macOS imklaunchagent).
-    ///   - NEVER kills a running DoubaoIme process on the first miss! Uses human-cadence Right Option x2
-    ///     (55ms hold, 195ms press-to-press — safely above Doubao's `interval-too-small` debounce guard),
-    ///     followed by a non-destructive TSM wake + retry (230ms cadence), and ONLY respawns if both fail
-    ///     or `forceRestartService == true`.
-    ///   - When DoubaoIme is not running (`pid == 0`), wakes macOS `imklaunchagent` properly via:
-    ///     Layer A (focus target chat box + TIS select + harmless RightArrow TSM wake) and
-    ///     Layer B (brief offscreen Cocoa KeyPanel NSTextField TSM activation fallback).
+    // MARK: - DoubaoSettingsInspector (Reads Doubao's real MMKV UserSettings in < 0.05ms, mtime-cached)
+
+    struct DoubaoUserConfig {
+        let isStartShortcutEnabled: Bool
+        let isGlobalShortcutEnabled: Bool
+        let shortcutKeyCode: CGKeyCode
+        let shortcutDisplay: String
+
+        static let fallback = DoubaoUserConfig(
+            isStartShortcutEnabled: true,
+            isGlobalShortcutEnabled: false,
+            shortcutKeyCode: CGKeyCode(kVK_RightOption),
+            shortcutDisplay: "RightOption"
+        )
+    }
+
+    private static var cachedDoubaoConfig: DoubaoUserConfig = .fallback
+    private static var cachedDoubaoConfigMtime: Date? = nil
+
+    static func readDoubaoUserConfig() -> DoubaoUserConfig {
+        let mmkvURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/DoubaoIme/.com.apple.xpc.activityd/com.apple.xpc.activity")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: mmkvURL.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            return cachedDoubaoConfig
+        }
+        if let prev = cachedDoubaoConfigMtime, prev == mtime {
+            return cachedDoubaoConfig
+        }
+        guard let data = try? Data(contentsOf: mmkvURL), data.count > 32 else {
+            return cachedDoubaoConfig
+        }
+
+        // MMKV stores sequential `"d"` (`0x01, 0x64`) + protobuf varint length + `bplist00` NSKeyedArchiver blobs.
+        // Pick the LAST valid `"d"` archive in the active region so we always read the latest settings!
+        let activeLen: Int = data.withUnsafeBytes { raw -> Int in
+            guard raw.count >= 4 else { return data.count }
+            let le = raw.load(as: UInt32.self)
+            return min(data.count, 4 + Int(UInt32(littleEndian: le)))
+        }
+        let magic = Data("bplist00".utf8)
+        var searchRange = 0..<activeLen
+        var latestDict: [String: Any]? = nil
+
+        while let found = data.range(of: magic, options: [], in: searchRange) {
+            // Decode protobuf varint byte-length stored immediately before `bplist00` (after `0x01, 0x64`)
+            var decodedLen: Int? = nil
+            for prefixBytes in 1...3 where found.lowerBound >= prefixBytes + 2 {
+                let keyCheckIdx = found.lowerBound - prefixBytes - 2
+                if data[keyCheckIdx] == 0x01 && data[keyCheckIdx + 1] == 0x64 {
+                    var val = 0
+                    var shift = 0
+                    var valid = true
+                    for i in 0..<prefixBytes {
+                        let b = Int(data[found.lowerBound - prefixBytes + i])
+                        val |= (b & 0x7F) << shift
+                        let isLast = (i == prefixBytes - 1)
+                        if (isLast && (b & 0x80) != 0) || (!isLast && (b & 0x80) == 0) {
+                            valid = false
+                            break
+                        }
+                        shift += 7
+                    }
+                    if valid && val >= 64 && found.lowerBound + val <= data.count {
+                        decodedLen = val
+                        break
+                    }
+                }
+            }
+
+            if let len = decodedLen {
+                let blob = data.subdata(in: found.lowerBound..<(found.lowerBound + len))
+                let allowed: [AnyClass] = [NSDictionary.self, NSArray.self, NSString.self, NSNumber.self, NSData.self]
+                if let obj = try? NSKeyedUnarchiver.unarchivedObject(ofClasses: allowed, from: blob) as? [String: Any],
+                   obj["asrShortcutKeyCode"] != nil {
+                    latestDict = obj
+                }
+                searchRange = (found.lowerBound + len)..<activeLen
+            } else {
+                searchRange = (found.lowerBound + 8)..<activeLen
+            }
+        }
+
+        if let dict = latestDict {
+            let startEnabled = (dict["isStartASRShortcutEnable"] as? NSNumber)?.boolValue ?? true
+            let globalEnabled = (dict["isGloableASRShortcutEnable"] as? NSNumber)?.boolValue ?? false
+            let keyCodeInt = (dict["asrShortcutKeyCode"] as? NSNumber)?.intValue ?? Int(kVK_RightOption)
+            let display = (dict["asrShortcutKeyDisplay"] as? String) ?? "RightOption"
+            cachedDoubaoConfig = DoubaoUserConfig(
+                isStartShortcutEnabled: startEnabled,
+                isGlobalShortcutEnabled: globalEnabled,
+                shortcutKeyCode: CGKeyCode(max(0, min(127, keyCodeInt))),
+                shortcutDisplay: display
+            )
+            cachedDoubaoConfigMtime = mtime
+        }
+        return cachedDoubaoConfig
+    }
+
+    /// Directly opens `DoubaoImeSettings.app` (normal GUI preference app inside `DoubaoIme.app/Contents/`).
+    /// Always works even when macOS's top-right menu bar fails to show Doubao's IMK menu!
+    static func openDoubaoSettingsApp() {
+        let candidates = [
+            URL(fileURLWithPath: "/Library/Input Methods/DoubaoIme.app/Contents/DoubaoImeSettings.app"),
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Input Methods/DoubaoIme.app/Contents/DoubaoImeSettings.app")
+        ]
+        guard let settingsURL = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
+            return
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        NSWorkspace.shared.openApplication(at: settingsURL, configuration: cfg, completionHandler: nil)
+    }
+
+    /// Reverse-engineered, deterministic InputMethodKit Doubao Voice launcher (v2.7):
+    ///   1) Reads the user's real Doubao MMKV config (`isGloableASRShortcutEnable`, `asrShortcutKeyCode`).
+    ///   2) When `isGloableASRShortcutEnable == false` (Doubao's default!), Doubao ONLY listens via local
+    ///      `DoubaoImeInputController.handle(_:client:)`. So we select `doubaoime.pinyin` FIRST and perform
+    ///      a selection-preserving real click (`forceClickForIMK: true`) on the chat box so Electron/Chromium
+    ///      unconditionally activates Cocoa `NSTextInputContext` (`IMKServer.activateServer`)!
+    ///   3) Dispatches the 4 modifier `flagsChanged` events on a dedicated `.userInteractive` thread (`hidPosterQueue`)
+    ///      with `38ms` hold and `148ms` press-to-press — dead center in Doubao's disassembled `(60ms .. 300ms)` window!
+    ///   4) Filters out Doubao's `中/英` `InputMethodSwitchToast` (`~60x34pt`) by requiring `width >= 130 && height >= 26`.
     static func triggerDoubaoVoice(
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
@@ -752,9 +942,18 @@ enum KeyInjector {
 
         let postEventOK = CGPreflightPostEventAccess()
         if !postEventOK {
-            _ = CGRequestPostEventAccess()
+            handleAccessibilityJustGranted()
         }
 
+        let doubaoCfg = readDoubaoUserConfig()
+        if !doubaoCfg.isStartShortcutEnabled {
+            logVoice("ABORT: Doubao isStartASRShortcutEnable == false in Doubao user settings!")
+            openDoubaoSettingsApp()
+            completion(false, "豆包设置中「双击唤醒语音」已关闭，已为你打开豆包设置")
+            return
+        }
+
+        let triggerKey = doubaoCfg.shortcutKeyCode
         voiceLaunchGeneration &+= 1
         let gen = voiceLaunchGeneration
         let isStale = { voiceLaunchGeneration != gen }
@@ -763,7 +962,7 @@ enum KeyInjector {
         let targetBid = targetApp?.bundleIdentifier ?? "nil"
         let tisId = currentInputSourceID() ?? "nil"
         let existingPid = runningDoubaoImeApp()?.processIdentifier ?? 0
-        logVoice("triggerDoubaoVoice start (forceRestart=\(forceRestartService), existingPid=\(existingPid), tis=\(tisId), postEvent=\(postEventOK), front=\(frontBid), target=\(targetBid))")
+        logVoice("triggerDoubaoVoice start (forceRestart=\(forceRestartService), pid=\(existingPid), tis=\(tisId), postEvent=\(postEventOK), globalASR=\(doubaoCfg.isGlobalShortcutEnabled), key=\(triggerKey)(\(doubaoCfg.shortcutDisplay)), front=\(frontBid), target=\(targetBid))")
 
         func runNativeIMKRespawn(killExisting: Bool, reasonToast: String) {
             guard !isStale() else { return }
@@ -782,28 +981,32 @@ enum KeyInjector {
                 let newPid = runningDoubaoImeApp()?.processIdentifier ?? 0
                 guard ready, newPid != 0 else {
                     logVoice("runNativeIMKRespawn FAILED (wakeSource=\(wakeSource), tis=\(currentInputSourceID() ?? "nil"))")
-                    completion(false, "豆包输入法未能拉起，请在输入框按一下键盘唤醒豆包或检查系统输入法设置")
+                    completion(false, "豆包输入法未能拉起，建议右键语音按钮打开豆包设置开启「全局语音输入」")
                     return
                 }
-                logVoice("runNativeIMKRespawn ready (newPid=\(newPid), wakeSource=\(wakeSource)), sending Right Option x2")
-                sendRightOptionDoubleTapAndVerify(generation: gen, tapHold: 0.055, pressInterval: 0.195, timeout: 1.05) { appeared in
+                logVoice("runNativeIMKRespawn ready (newPid=\(newPid), wakeSource=\(wakeSource)), sending key=\(triggerKey) x2")
+                sendModifierDoubleTapAndVerify(keyCode: triggerKey, generation: gen, tapHold: 0.038, pressInterval: 0.148, timeout: 1.05) { appeared in
                     guard !isStale() else { return }
                     logVoice("runNativeIMKRespawn verify appeared=\(appeared) (pid=\(newPid), winSummary=\(doubaoWindowsDebugSummary()))")
                     if appeared {
                         completion(true, killExisting ? "已重启豆包输入法并拉起语音" : "豆包语音已启动 · 再次点击即可发送")
                     } else {
-                        // One more gentle retry after extra warm-up beat (freshly spawned DoubaoIme can take ~1s to init ASR monitor)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
                             guard !isStale() else { return }
-                            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                            _ = selectDoubaoInputSourceIfNeeded()
+                            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus, forceClickForIMK: true) { _ in
                                 guard !isStale() else { return }
-                                sendRightOptionDoubleTapAndVerify(generation: gen, tapHold: 0.060, pressInterval: 0.230, timeout: 1.05) { appeared2 in
+                                postHarmlessTSMWakeKey()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
                                     guard !isStale() else { return }
-                                    logVoice("runNativeIMKRespawn retry2 appeared=\(appeared2) (pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0))")
-                                    if appeared2 {
-                                        completion(true, "豆包语音已启动 · 再次点击即可发送")
-                                    } else {
-                                        completion(false, "豆包输入法已就绪但语音未弹出，请确认豆包快捷键为双击右 ⌥")
+                                    sendModifierDoubleTapAndVerify(keyCode: triggerKey, generation: gen, tapHold: 0.042, pressInterval: 0.165, timeout: 1.05) { appeared2 in
+                                        guard !isStale() else { return }
+                                        logVoice("runNativeIMKRespawn retry2 appeared=\(appeared2) (pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0), winSummary=\(doubaoWindowsDebugSummary()))")
+                                        if appeared2 {
+                                            completion(true, "豆包语音已启动 · 再次点击即可发送")
+                                        } else {
+                                            completion(false, "豆包语音未弹出，请右键语音按钮打开豆包设置开启「全局语音输入」")
+                                        }
                                     }
                                 }
                             }
@@ -818,61 +1021,75 @@ enum KeyInjector {
             return
         }
 
-        // If DoubaoIme is not running at all, wake it cleanly via imklaunchagent without killing anything
         if runningDoubaoImeApp() == nil {
             runNativeIMKRespawn(killExisting: false, reasonToast: "正在拉起豆包输入法服务…")
             return
         }
 
-        // Fast Path: DoubaoIme is already running
-        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
+        if isDoubaoVoiceOverlayVisible() {
+            logVoice("Fast path: voice overlay already visible before focus")
+            completion(true, "豆包语音已开启 · 再次点击即可发送")
+            return
+        }
+
+        // CRITICAL ORDER when Doubao's `isGloableASRShortcutEnable == false`:
+        // Select Doubao via TIS *BEFORE* click-focusing the chat box so that Cocoa/Electron activates
+        // `NSTextInputContext` (`IMKInputController`) directly onto DoubaoIme on that click!
+        let switchedBeforeFocus = selectDoubaoInputSourceIfNeeded()
+        let needForceClick = !doubaoCfg.isGlobalShortcutEnabled || switchedBeforeFocus
+
+        ensureChatInputFocused(
+            targetApp: targetApp,
+            enabled: autoFocus,
+            forceClickForIMK: needForceClick
+        ) { outcome in
             guard !isStale() else { return }
-            let switchedSource = selectDoubaoInputSourceIfNeeded()
-            let bindDelay: TimeInterval = switchedSource ? 0.18 : 0.06
-            logVoice("Fast path focus=\(outcome) switchedSource=\(switchedSource) tis=\(currentInputSourceID() ?? "nil")")
+            let switchedAfter = selectDoubaoInputSourceIfNeeded()
+            if needForceClick {
+                postHarmlessTSMWakeKey()
+            }
+            let bindDelay: TimeInterval = (switchedBeforeFocus || switchedAfter) ? 0.14 : (needForceClick ? 0.08 : 0.04)
+            logVoice("Fast path focus=\(outcome) forceClick=\(needForceClick) switched=\(switchedBeforeFocus || switchedAfter) tis=\(currentInputSourceID() ?? "nil")")
 
             DispatchQueue.main.asyncAfter(deadline: .now() + bindDelay) {
                 guard !isStale() else { return }
 
                 if isDoubaoVoiceOverlayVisible() {
-                    logVoice("Fast path: overlay already visible")
+                    logVoice("Fast path: overlay became visible")
                     completion(true, "豆包语音已开启 · 再次点击即可发送")
                     return
                 }
 
-                // Attempt 1: Human-cadence Right Option x2 (55ms hold, 195ms press-to-press)
-                sendRightOptionDoubleTapAndVerify(generation: gen, tapHold: 0.055, pressInterval: 0.195, timeout: 0.85) { appeared in
+                // Attempt 1: Precision `.userInteractive` hardware double-tap (38ms hold, 148ms press-to-press)
+                sendModifierDoubleTapAndVerify(keyCode: triggerKey, generation: gen, tapHold: 0.038, pressInterval: 0.148, timeout: 0.85) { appeared in
                     guard !isStale() else { return }
                     let pidNow = runningDoubaoImeApp()?.processIdentifier ?? 0
                     logVoice("Fast path attempt1 appeared=\(appeared) (pid=\(pidNow), winSummary=\(doubaoWindowsDebugSummary()))")
                     if appeared {
-                        if outcome == .refocused {
-                            completion(true, "已聚焦对话框 · 正在语音输入")
-                        } else {
-                            completion(true, "豆包语音已启动 · 再次点击即可发送")
-                        }
+                        completion(true, outcome == .refocused ? "已聚焦对话框 · 正在语音输入" : "豆包语音已启动 · 再次点击即可发送")
                         return
                     }
 
-                    // Attempt 2 (NON-DESTRUCTIVE): Never kill DoubaoIme on first miss!
-                    // Re-focus chat box + send harmless RightArrow to bind IMKInputController, then retry with 230ms cadence.
-                    onProgress?("正在重新绑定输入框并唤醒豆包语音…")
-                    ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome2 in
+                    // Attempt 2 (NON-DESTRUCTIVE): Cycle TIS ABC -> Doubao + force real click-bind + 165ms double-tap
+                    onProgress?("正在激活豆包输入会话并重试…")
+                    rebindDoubaoInputSource {
                         guard !isStale() else { return }
-                        _ = selectDoubaoInputSourceIfNeeded()
-                        postHarmlessTSMWakeKey()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        ensureChatInputFocused(targetApp: targetApp, enabled: true, forceClickForIMK: true) { outcome2 in
                             guard !isStale() else { return }
-                            sendRightOptionDoubleTapAndVerify(generation: gen, tapHold: 0.060, pressInterval: 0.230, timeout: 0.95) { appeared2 in
+                            postHarmlessTSMWakeKey()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                                 guard !isStale() else { return }
-                                logVoice("Fast path attempt2 appeared=\(appeared2) (focus2=\(outcome2), pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0), winSummary=\(doubaoWindowsDebugSummary()))")
-                                if appeared2 {
-                                    completion(true, "豆包语音已启动 · 再次点击即可发送")
-                                    return
-                                }
+                                sendModifierDoubleTapAndVerify(keyCode: triggerKey, generation: gen, tapHold: 0.042, pressInterval: 0.165, timeout: 0.95) { appeared2 in
+                                    guard !isStale() else { return }
+                                    logVoice("Fast path attempt2 appeared=\(appeared2) (focus2=\(outcome2), pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0), winSummary=\(doubaoWindowsDebugSummary()))")
+                                    if appeared2 {
+                                        completion(true, "豆包语音已启动 · 再次点击即可发送")
+                                        return
+                                    }
 
-                                // Tier 2: Both attempts failed -> true zombie recovery via IMK respawn
-                                runNativeIMKRespawn(killExisting: true, reasonToast: "豆包未响应，正在自动重置输入法并重试…")
+                                    // Tier 2: Both non-destructive attempts failed -> full IMK server respawn
+                                    runNativeIMKRespawn(killExisting: true, reasonToast: "豆包未响应，正在自动重置输入法并重试…")
+                                }
                             }
                         }
                     }
@@ -881,35 +1098,50 @@ enum KeyInjector {
         }
     }
 
-    private static func postRightOptionDoubleTap(
+    /// Dispatches a precision 2-tap modifier sequence on `hidPosterQueue` (`.userInteractive` QoS)
+    /// so main-thread UI animations or AX calls can NEVER stretch the interval past Doubao's 300ms ceiling!
+    private static func postModifierDoubleTap(
+        keyCode: CGKeyCode,
         generation: Int? = nil,
-        tapHold: TimeInterval = 0.055,
-        pressInterval: TimeInterval = 0.195,
-        onSecondTapSent: (() -> Void)? = nil
+        tapHold: TimeInterval = 0.038,
+        pressInterval: TimeInterval = 0.148,
+        onCompleted: (@MainActor () -> Void)? = nil
     ) {
-        let singleTap = {
-            postRightOptionFlag(pressed: true)
-            DispatchQueue.main.asyncAfter(deadline: .now() + tapHold) {
-                postRightOptionFlag(pressed: false)
-            }
-        }
+        let gapBetweenTaps = max(0.055, pressInterval - tapHold)
+        hidPosterQueue.async {
+            postModifierFlagEvent(keyCode: keyCode, pressed: true)
+            Thread.sleep(forTimeInterval: tapHold)
+            postModifierFlagEvent(keyCode: keyCode, pressed: false)
 
-        singleTap()
-        DispatchQueue.main.asyncAfter(deadline: .now() + pressInterval) {
-            if let gen = generation, voiceLaunchGeneration != gen { return }
-            singleTap()
-            onSecondTapSent?()
+            Thread.sleep(forTimeInterval: gapBetweenTaps)
+
+            postModifierFlagEvent(keyCode: keyCode, pressed: true)
+            Thread.sleep(forTimeInterval: tapHold)
+            postModifierFlagEvent(keyCode: keyCode, pressed: false)
+
+            if let onCompleted {
+                DispatchQueue.main.async {
+                    if let gen = generation, voiceLaunchGeneration != gen { return }
+                    onCompleted()
+                }
+            }
         }
     }
 
-    private static func sendRightOptionDoubleTapAndVerify(
+    private static func sendModifierDoubleTapAndVerify(
+        keyCode: CGKeyCode,
         generation: Int,
-        tapHold: TimeInterval = 0.055,
-        pressInterval: TimeInterval = 0.195,
+        tapHold: TimeInterval = 0.038,
+        pressInterval: TimeInterval = 0.148,
         timeout: TimeInterval,
         completion: @escaping (Bool) -> Void
     ) {
-        postRightOptionDoubleTap(generation: generation, tapHold: tapHold, pressInterval: pressInterval) {
+        postModifierDoubleTap(
+            keyCode: keyCode,
+            generation: generation,
+            tapHold: tapHold,
+            pressInterval: pressInterval
+        ) {
             let deadline = CACurrentMediaTime() + timeout
             @MainActor func checkOverlay() {
                 guard voiceLaunchGeneration == generation else { return }
@@ -921,12 +1153,11 @@ enum KeyInjector {
                     completion(false)
                     return
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
                     checkOverlay()
                 }
             }
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + tapHold + 0.07) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 checkOverlay()
             }
         }
@@ -969,9 +1200,10 @@ enum KeyInjector {
         }
 
         if overlayActive {
+            let stopKey = readDoubaoUserConfig().shortcutKeyCode
             // Brief 120ms tail buffer so clicking Send right at the end of a sentence doesn't clip the last word
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                postRightOptionDoubleTap(tapHold: 0.055, pressInterval: 0.195) {
+                postModifierDoubleTap(keyCode: stopKey, tapHold: 0.038, pressInterval: 0.148) {
                     // Wait until Doubao's voice bar actually disappears (cloud ASR finished committing)
                     waitForDoubaoOverlayToClose(deadline: CACurrentMediaTime() + 1.8) {
                         beginSettleAndSend(true)
@@ -1110,11 +1342,13 @@ enum KeyInjector {
     /// Cancels active Doubao voice recording without sending the message.
     static func cancelDoubaoVoiceOnly() {
         guard isAccessibilityTrusted(), isDoubaoVoiceOverlayVisible() else { return }
-        postRightOptionDoubleTap(tapHold: 0.055, pressInterval: 0.195)
+        let stopKey = readDoubaoUserConfig().shortcutKeyCode
+        postModifierDoubleTap(keyCode: stopKey, tapHold: 0.038, pressInterval: 0.148)
     }
 
-    /// Detects whether DoubaoIme currently has a visible floating voice dictation bar on screen.
-    private static func isDoubaoVoiceOverlayVisible() -> Bool {
+    /// Detects whether DoubaoIme currently has its actual ASR voice dictation floating panel on screen.
+    /// Excludes Doubao's compact `中/英` `InputMethodSwitchToast` (~60x34pt) by requiring `width >= 130 && height >= 26`.
+    static func isDoubaoVoiceOverlayVisible() -> Bool {
         let pids = Set(
             NSRunningApplication.runningApplications(withBundleIdentifier: doubaoImeBundleId)
                 .filter { !$0.isTerminated }
@@ -1130,7 +1364,7 @@ enum KeyInjector {
             guard alpha > 0.05 else { continue }
             if let bounds = w[kCGWindowBounds as String] as? [String: CGFloat],
                let width = bounds["Width"], let height = bounds["Height"],
-               width >= 30, height >= 16 {
+               width >= 130, height >= 26 {
                 return true
             }
         }
@@ -1196,13 +1430,18 @@ enum KeyInjector {
 
         let finishWithWarmup: (String) -> Void = { wakeSource in
             guard !isStale() else { return }
-            // Give freshly spawned DoubaoIme 650ms to initialize its IMK controller & ASR shortcut monitor
+            // Give freshly spawned DoubaoIme 650ms to initialize its IMK controller & ASR shortcut monitor,
+            // then select Doubao and force a real click-bind on the target chat box!
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
                 guard !isStale() else { return }
-                ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                _ = selectDoubaoInputSourceIfNeeded()
+                ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus, forceClickForIMK: true) { _ in
                     guard !isStale() else { return }
-                    _ = selectDoubaoInputSourceIfNeeded()
-                    completion(true, wakeSource)
+                    postHarmlessTSMWakeKey()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        guard !isStale() else { return }
+                        completion(true, wakeSource)
+                    }
                 }
             }
         }
@@ -1266,13 +1505,14 @@ enum KeyInjector {
 
         let proceedAfterStop = {
             guard !isStale() else { return }
-            // Layer A: Focus target chat box -> select Doubao via TIS -> harmless RightArrow to trigger TSM/imklaunchagent
-            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
+            // Layer A: Select Doubao via TIS FIRST -> real click-focus target chat box -> inert F20 key to wake imklaunchagent
+            let selStatus = TISSelectInputSource(doubaoSource)
+            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus, forceClickForIMK: true) { outcome in
                 guard !isStale() else { return }
-                let selStatus = TISSelectInputSource(doubaoSource)
+                _ = TISSelectInputSource(doubaoSource)
                 logVoice("respawnDoubaoViaIMK Layer A: focus=\(outcome), TISSelectStatus=\(selStatus)")
 
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                     guard !isStale() else { return }
                     postHarmlessTSMWakeKey()
 
@@ -1331,10 +1571,11 @@ enum KeyInjector {
         }
     }
 
-    /// Sends a zero-side-effect `RightArrow` key press so the focused text field's TSMDocument
-    /// triggers macOS `imklaunchagent` to spawn/bind the active Input Method without modifying text.
+    /// Sends an inert `F20` (`0x5A`) key press so the focused text field's TSMDocument triggers macOS
+    /// `imklaunchagent` / `IMKInputController` activation WITHOUT moving the caret, accepting autocomplete,
+    /// or triggering Doubao's `Shift` CN/EN toggle!
     private static func postHarmlessTSMWakeKey() {
-        postKeyCombo(keyCode: CGKeyCode(kVK_RightArrow), flags: [])
+        postKeyCombo(keyCode: CGKeyCode(kVK_F20), flags: [])
     }
 
     private static func currentInputSourceID() -> String? {
@@ -1458,15 +1699,30 @@ enum KeyInjector {
         }
     }
 
-    private static func postRightOptionFlag(pressed: Bool) {
+    /// Thread-safe modifier `flagsChanged` poster supporting all macOS hardware modifier keyCodes
+    /// with explicit monotonic `uptimeNanoseconds` timestamps.
+    private nonisolated static func postModifierFlagEvent(keyCode: CGKeyCode, pressed: Bool) {
         guard let source = CGEventSource(stateID: .hidSystemState) ?? CGEventSource(stateID: .combinedSessionState) else { return }
-        guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_RightOption), keyDown: pressed) else {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: pressed) else {
             return
         }
         event.type = .flagsChanged
         event.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
         if pressed {
-            event.flags = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x00000040)
+            let rawMask: UInt64
+            switch Int(keyCode) {
+            case kVK_RightOption:  rawMask = CGEventFlags.maskAlternate.rawValue | 0x00000040
+            case kVK_Option:       rawMask = CGEventFlags.maskAlternate.rawValue | 0x00000020
+            case kVK_RightControl: rawMask = CGEventFlags.maskControl.rawValue   | 0x00002000
+            case kVK_Control:      rawMask = CGEventFlags.maskControl.rawValue   | 0x00000001
+            case kVK_RightCommand: rawMask = CGEventFlags.maskCommand.rawValue   | 0x00000010
+            case kVK_Command:      rawMask = CGEventFlags.maskCommand.rawValue   | 0x00000008
+            case kVK_RightShift:   rawMask = CGEventFlags.maskShift.rawValue     | 0x00000004
+            case kVK_Shift:        rawMask = CGEventFlags.maskShift.rawValue     | 0x00000002
+            case kVK_Function:     rawMask = CGEventFlags.maskSecondaryFn.rawValue
+            default:               rawMask = CGEventFlags.maskAlternate.rawValue | 0x00000040
+            }
+            event.flags = CGEventFlags(rawValue: rawMask)
         } else {
             event.flags = []
         }
@@ -1479,6 +1735,9 @@ enum KeyInjector {
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return
         }
+        let nowNs = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
+        keyDown.timestamp = nowNs
+        keyUp.timestamp = nowNs
         keyDown.flags = flags
         keyUp.flags = flags
         keyDown.post(tap: .cghidEventTap)

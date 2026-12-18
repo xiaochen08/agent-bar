@@ -61,6 +61,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupBarPanel() {
         let initialFrame = defaultScreenPosition()
         barPanel = NonActivatingPanel(contentRect: initialFrame)
+        barPanel.onWindowDragEnded = { [weak self] in
+            self?.saveCurrentWindowOffsetAfterDrag()
+        }
 
         let badgeView = FloatingBadgeView(
             store: store,
@@ -399,6 +402,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleBarDidMove(_ notification: Notification) {
         guard !isProgrammaticMove else { return }
+        saveCurrentWindowOffsetAfterDrag()
+    }
+
+    private func saveCurrentWindowOffsetAfterDrag() {
         guard let anchor = lastAnchorFrame ?? tracker.currentTargetWindowFrame() else { return }
         let frame = barPanel.frame
         let dx: CGFloat
@@ -409,6 +416,11 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let dy = frame.minY - anchor.minY
         store.saveBadgeOffset(CGPoint(x: dx, y: dy), for: store.activeAppBundleId)
+    }
+
+    /// Belt-and-suspenders guard: ignores any stray click firing within 180ms of finishing a window drag.
+    private var isWithinPostDragGuard: Bool {
+        (CACurrentMediaTime() - barPanel.lastDragEndTime) < 0.18
     }
 
     private func setupKeyInjectorHooks() {
@@ -433,6 +445,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Actions
 
     private func runCommand(_ item: CommandItem, overrideAutoSend: Bool?) {
+        guard !isWithinPostDragGuard else { return }
         let shouldSend = overrideAutoSend ?? store.autoSend
         let wasPickerOpen = (pickerPanel?.isVisible == true)
         closePicker()
@@ -454,6 +467,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleCopy(selectAll: Bool) {
+        guard !isWithinPostDragGuard else { return }
         closePicker()
         KeyInjector.copyInputBoxContent(
             selectAllFirst: selectAll,
@@ -487,6 +501,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handlePaste(autoSend: Bool) {
+        guard !isWithinPostDragGuard else { return }
         closePicker()
         KeyInjector.pasteIntoInputBox(
             autoSend: autoSend,
@@ -510,6 +525,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleDoubaoVoiceStart(forceRestart: Bool = false) {
+        guard !isWithinPostDragGuard else { return }
         closePicker()
         guard KeyInjector.isAccessibilityTrusted() else {
             store.showToast("未获得辅助功能权限，请点左侧橙色 ! 授权", isWarning: true)
@@ -578,8 +594,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let pickerWidth: CGFloat = 480
-        let pickerHeight: CGFloat = 430
+        let pickerWidth: CGFloat = 500
+        let pickerHeight: CGFloat = 460
         let barFrame = barPanel.frame
 
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(barFrame) })?.visibleFrame

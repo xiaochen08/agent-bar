@@ -20,11 +20,19 @@ final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
-// MARK: - Non-Activating Transparent Floating Panel
+// MARK: - Non-Activating Transparent Floating Panel (Smart 4.5pt Drag-vs-Click Isolation)
 
 final class NonActivatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    /// Timestamp of the last completed window drag (used as extra guard against accidental click triggers).
+    private(set) var lastDragEndTime: TimeInterval = 0
+    var onWindowDragEnded: (() -> Void)?
+
+    private var mouseDownScreenLoc: NSPoint?
+    private var mouseDownWindowOrigin: NSPoint = .zero
+    private var didExceedDragThreshold: Bool = false
 
     init(contentRect: NSRect) {
         super.init(
@@ -37,12 +45,71 @@ final class NonActivatingPanel: NSPanel {
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         hidesOnDeactivate = false
-        isMovableByWindowBackground = true
+        // Handled manually in sendEvent(_:) with a 4.5pt threshold so dragging on ANY button never misfires a click!
+        isMovableByWindowBackground = false
         acceptsMouseMovedEvents = true
         backgroundColor = .clear
         isOpaque = false
         hasShadow = false
         animationBehavior = .none
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            mouseDownScreenLoc = NSEvent.mouseLocation
+            mouseDownWindowOrigin = frame.origin
+            didExceedDragThreshold = false
+            super.sendEvent(event)
+
+        case .leftMouseDragged:
+            if let start = mouseDownScreenLoc {
+                let current = NSEvent.mouseLocation
+                let dx = current.x - start.x
+                let dy = current.y - start.y
+                if !didExceedDragThreshold && hypot(dx, dy) > 4.5 {
+                    didExceedDragThreshold = true
+                }
+                if didExceedDragThreshold {
+                    setFrameOrigin(NSPoint(
+                        x: mouseDownWindowOrigin.x + dx,
+                        y: mouseDownWindowOrigin.y + dy
+                    ))
+                    // Swallow drag event so SwiftUI buttons never track it as a press
+                    return
+                }
+            }
+            super.sendEvent(event)
+
+        case .leftMouseUp:
+            let wasDragging = didExceedDragThreshold
+            mouseDownScreenLoc = nil
+            didExceedDragThreshold = false
+
+            if wasDragging {
+                lastDragEndTime = CACurrentMediaTime()
+                onWindowDragEnded?()
+                // Deliver an off-bounds mouseUp so SwiftUI clears pressed state WITHOUT firing the button's action
+                if let cancelUp = NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: NSPoint(x: -9999, y: -9999),
+                    modifierFlags: event.modifierFlags,
+                    timestamp: event.timestamp,
+                    windowNumber: windowNumber,
+                    context: nil,
+                    eventNumber: event.eventNumber,
+                    clickCount: 1,
+                    pressure: 0
+                ) {
+                    super.sendEvent(cancelUp)
+                }
+                return
+            }
+            super.sendEvent(event)
+
+        default:
+            super.sendEvent(event)
+        }
     }
 }
 
@@ -933,6 +1000,15 @@ struct FloatingBadgeView: View {
                         }
                     }
                 }
+                if !store.customCommands.isEmpty {
+                    Section("固定提示词") {
+                        ForEach(store.customCommands) { custom in
+                            Button(custom.label) {
+                                store.replaceRestingSlot(at: index, with: .command(custom.id))
+                            }
+                        }
+                    }
+                }
                 Section("Vibe 短语模板") {
                     ForEach(CommandStore.builtInSnippets) { snippet in
                         Button(snippet.label) {
@@ -1215,9 +1291,11 @@ struct CommandPickerView: View {
     @State private var searchText: String = ""
     @State private var selectedCategory: CommandCategory? = nil
     @State private var showAddForm: Bool = false
+    @State private var editingPromptId: String? = nil
     @State private var newCommandText: String = ""
     @State private var newLabelText: String = ""
-    @State private var newSummaryText: String = ""
+    @State private var newPinToTray: Bool = true
+    @State private var newPinToResting: Bool = false
     @FocusState private var searchFocused: Bool
 
     private var surfaceColor: Color {
@@ -1305,6 +1383,15 @@ struct CommandPickerView: View {
                                 }
                             }
                         }
+                        if !store.customCommands.isEmpty {
+                            Section("固定提示词") {
+                                ForEach(store.customCommands) { custom in
+                                    Button(custom.label) {
+                                        store.addRestingSlot(.command(custom.id))
+                                    }
+                                }
+                            }
+                        }
                         Section("Vibe 短语模板") {
                             ForEach(CommandStore.builtInSnippets) { snippet in
                                 Button(snippet.label) {
@@ -1374,28 +1461,38 @@ struct CommandPickerView: View {
 
             Divider().overlay(hairlineColor)
 
-            // Category Tabs + Custom Command Trigger
-            HStack(spacing: 6) {
+            // Category Tabs + Pinned Prompt Creator Trigger
+            HStack(spacing: 5) {
                 categoryTab(title: "全部", count: store.allCommands.count, selected: selectedCategory == nil) {
                     selectedCategory = nil
                 }
                 ForEach(CommandCategory.allCases) { cat in
                     let count = store.categoryCounts[cat] ?? 0
-                    categoryTab(title: cat.rawValue, count: count, selected: selectedCategory == cat) {
+                    categoryTab(title: cat.tabTitle, count: count, selected: selectedCategory == cat) {
                         selectedCategory = cat
                     }
                 }
                 Spacer()
                 Button {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                        showAddForm.toggle()
+                        if showAddForm {
+                            showAddForm = false
+                            editingPromptId = nil
+                        } else {
+                            editingPromptId = nil
+                            newLabelText = ""
+                            newCommandText = ""
+                            newPinToTray = true
+                            newPinToResting = false
+                            showAddForm = true
+                        }
                     }
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: showAddForm ? "minus" : "plus")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text("新命令")
-                            .font(.system(size: 11, weight: .medium))
+                        Text(showAddForm ? "收起" : "固定提示词")
+                            .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(Color.accentColor)
                 }
@@ -1404,22 +1501,14 @@ struct CommandPickerView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
 
-            // Quick-add custom command / Vibe snippet drawer
+            // Multi-line Pinned Prompt Creator / Editor Drawer
             if showAddForm {
-                VStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 6) {
-                        TextField("输入命令或 Vibe 模板，支持 {{clipboard}} 嵌入剪贴板", text: $newCommandText)
+                        TextField("提示词短名（如：前端规范、防乱改，可不填自动截取）", text: $newLabelText)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12))
-                        TextField("短名（可选）", text: $newLabelText)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12))
-                            .frame(width: 96)
-                    }
-                    HStack(spacing: 6) {
-                        TextField("说明（可选）", text: $newSummaryText)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12))
+
                         Button("+ {{clipboard}}") {
                             if newCommandText.isEmpty {
                                 newCommandText = "{{clipboard}}"
@@ -1431,16 +1520,80 @@ struct CommandPickerView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .help("插入剪贴板变量：执行时自动替换为当前剪贴板内容")
-                        Button("添加") {
-                            store.addCustomCommand(
-                                command: newCommandText,
-                                label: newLabelText,
-                                summary: newSummaryText
+                        .help("可选：插入剪贴板变量，执行时自动替换为当前剪贴板内容")
+                    }
+
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $newCommandText)
+                            .font(.system(size: 12))
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .frame(height: 82)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(subtleFill)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(hairlineColor, lineWidth: 0.7)
+                                    )
                             )
+
+                        if newCommandText.isEmpty {
+                            Text("粘贴或输入一段固定提示词文本（支持多行，纯文本直接填入/发送）…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary.opacity(0.65))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
+                                .allowsHitTesting(false)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        if editingPromptId == nil {
+                            Toggle("置顶到展开栏", isOn: $newPinToTray)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 11))
+                            Toggle("常驻角标外", isOn: $newPinToResting)
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 11))
+                        } else {
+                            Text("正在编辑已有固定提示词")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("取消") {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                showAddForm = false
+                                editingPromptId = nil
+                                newCommandText = ""
+                                newLabelText = ""
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+
+                        Button(editingPromptId == nil ? "保存固定" : "保存修改") {
+                            if let editId = editingPromptId {
+                                store.updateCustomCommand(
+                                    id: editId,
+                                    command: newCommandText,
+                                    label: newLabelText,
+                                    summary: ""
+                                )
+                            } else {
+                                store.addCustomCommand(
+                                    command: newCommandText,
+                                    label: newLabelText,
+                                    summary: "",
+                                    pinToTray: newPinToTray,
+                                    pinToResting: newPinToResting
+                                )
+                            }
                             newCommandText = ""
                             newLabelText = ""
-                            newSummaryText = ""
+                            editingPromptId = nil
                             showAddForm = false
                         }
                         .buttonStyle(.borderedProminent)
@@ -1449,7 +1602,7 @@ struct CommandPickerView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.bottom, 9)
+                .padding(.bottom, 10)
             }
 
             Divider().overlay(hairlineColor)
@@ -1486,6 +1639,14 @@ struct CommandPickerView: View {
                                         store.addRestingSlot(slot)
                                     }
                                 },
+                                onEdit: item.isCustom ? {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                        editingPromptId = item.id
+                                        newLabelText = item.label
+                                        newCommandText = item.command
+                                        showAddForm = true
+                                    }
+                                } : nil,
                                 onDelete: item.isCustom ? { store.removeCustomCommand(item) } : nil
                             )
                         }
@@ -1503,7 +1664,7 @@ struct CommandPickerView: View {
                 )
         )
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .frame(width: 460, height: 420)
+        .frame(width: 500, height: 460)
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 searchFocused = true
@@ -1534,6 +1695,7 @@ private struct FlatPickerRowView: View {
     let onSelect: () -> Void
     let onTogglePinToTray: () -> Void
     let onToggleResting: () -> Void
+    let onEdit: (() -> Void)?
     let onDelete: (() -> Void)?
 
     @State private var isHovered = false
@@ -1590,6 +1752,17 @@ private struct FlatPickerRowView: View {
             .buttonStyle(.plain)
             .help(isPinnedToTray ? "从悬停展开栏移除" : "加入悬停展开栏")
 
+            if let onEdit {
+                Button(action: onEdit) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.secondary.opacity(0.8))
+                        .frame(width: 20, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("编辑此固定提示词")
+            }
+
             if let onDelete {
                 Button(action: onDelete) {
                     Image(systemName: "trash")
@@ -1598,7 +1771,7 @@ private struct FlatPickerRowView: View {
                         .frame(width: 20, height: 22)
                 }
                 .buttonStyle(.plain)
-                .help("删除此自定义命令")
+                .help("删除此固定提示词")
             }
         }
         .padding(.horizontal, 10)

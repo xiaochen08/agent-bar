@@ -9,6 +9,13 @@ enum CommandCategory: String, Codable, CaseIterable, Identifiable {
     case custom = "自定义"
 
     var id: String { rawValue }
+
+    var tabTitle: String {
+        switch self {
+        case .custom: return "固定提示词"
+        default: return rawValue
+        }
+    }
 }
 
 struct ClipboardHistoryItem: Identifiable, Equatable {
@@ -590,25 +597,95 @@ final class CommandStore: ObservableObject {
 
     // MARK: - Custom Commands
 
-    func addCustomCommand(command: String, label: String, summary: String) {
+    func addCustomCommand(
+        command: String,
+        label: String,
+        summary: String,
+        pinToTray: Bool = true,
+        pinToResting: Bool = false
+    ) {
         let cleanCmd = CommandItem.normalizedCommand(command)
         guard !cleanCmd.isEmpty else { return }
-        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? cleanCmd : label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "自定义快捷命令" : summary.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLabel: String
+        if !trimmedLabel.isEmpty {
+            cleanLabel = trimmedLabel
+        } else {
+            let firstLine = cleanCmd
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanLabel = firstLine.count > 10 ? String(firstLine.prefix(10)) + "…" : firstLine
+        }
+
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSummary: String
+        if !trimmedSummary.isEmpty {
+            cleanSummary = trimmedSummary
+        } else {
+            let preview = cleanCmd
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanSummary = preview.count > 65 ? String(preview.prefix(65)) + "…" : preview
+        }
+
         let newItem = CommandItem(
             id: "custom:\(UUID().uuidString)",
             command: cleanCmd,
             label: cleanLabel,
             summary: cleanSummary,
             category: .custom,
-            sourceTag: "自定义",
+            sourceTag: "提示词",
             isCustom: true
         )
         customCommands.append(newItem)
-        var list = activePinnedIds
-        list.append(newItem.id)
-        customPinnedIds = list
-        showToast("已添加并置顶 \(cleanLabel)")
+
+        if pinToTray {
+            var list = activePinnedIds
+            list.append(newItem.id)
+            customPinnedIds = list
+        }
+        if pinToResting {
+            addRestingSlot(.command(newItem.id))
+        }
+        showToast("已固定提示词「\(cleanLabel)」")
+    }
+
+    func updateCustomCommand(id: String, command: String, label: String, summary: String) {
+        guard let idx = customCommands.firstIndex(where: { $0.id == id }) else { return }
+        let cleanCmd = CommandItem.normalizedCommand(command)
+        guard !cleanCmd.isEmpty else { return }
+
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLabel: String
+        if !trimmedLabel.isEmpty {
+            cleanLabel = trimmedLabel
+        } else {
+            let firstLine = cleanCmd
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanLabel = firstLine.count > 10 ? String(firstLine.prefix(10)) + "…" : firstLine
+        }
+
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSummary: String
+        if !trimmedSummary.isEmpty {
+            cleanSummary = trimmedSummary
+        } else {
+            let preview = cleanCmd
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanSummary = preview.count > 65 ? String(preview.prefix(65)) + "…" : preview
+        }
+
+        customCommands[idx].command = cleanCmd
+        customCommands[idx].label = cleanLabel
+        customCommands[idx].summary = cleanSummary
+        showToast("已更新提示词「\(cleanLabel)」")
     }
 
     func removeCustomCommand(_ item: CommandItem) {

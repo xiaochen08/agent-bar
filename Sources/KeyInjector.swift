@@ -20,6 +20,11 @@ enum KeyInjector {
     private static var enhancedUIPids: Set<pid_t> = []
     private static var lastHealthyDoubaoPid: pid_t = 0
     private static var lastHealthyDoubaoTime: TimeInterval = 0
+    private static var voiceLaunchGeneration: Int = 0
+
+    static func cancelPendingVoiceLaunch() {
+        voiceLaunchGeneration &+= 1
+    }
 
     static func invalidateCache(forPid pid: pid_t) {
         cachedChatInputByPid.removeValue(forKey: pid)
@@ -715,10 +720,12 @@ enum KeyInjector {
     private static let doubaoImeBundleId = "com.bytedance.inputmethod.doubaoime"
     private static let doubaoImeSourceId = "com.bytedance.inputmethod.doubaoime.pinyin"
 
-    /// Strictly ordered 3-stage Doubao Voice launch pipeline:
-    /// 1) Ensure macOS DoubaoIme service is running, responsive, and selected as active input source.
-    /// 2) Activate target AI window & force-focus the chat input box (binding IMK to the focused editor).
-    /// 3) Synthesize hardware double-tap Right Option to start Doubao Voice dictation.
+    /// Closed-loop, self-healing 3-tier Doubao Voice launch pipeline:
+    ///   - Tier 0 (Fast Path): Ensure DoubaoIme running + selected -> focus chat box -> Right Option x2 -> VERIFY overlay appeared.
+    ///   - Tier 1 (Auto-Rebind): If overlay did NOT appear within 450ms (ghost/stale IMK), cycle ABC -> DoubaoIme, refocus, retry & verify.
+    ///   - Tier 2 (Auto-Restart): If STILL no overlay (dead CGEventTap / zombie DoubaoIme after sleep), restart DoubaoIme.app cleanly,
+    ///     rebind TIS input source, refocus chat box, retry & verify.
+    /// Never silently fakes success: if all tiers fail, returns ok=false so the waveform resets cleanly.
     static func triggerDoubaoVoice(
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
@@ -731,42 +738,144 @@ enum KeyInjector {
             return
         }
 
-        // Stage 1: Ensure DoubaoIme service is alive, responsive, and selected
-        ensureDoubaoServiceReady(forceRestart: forceRestartService, onProgress: onProgress) { serviceOK, didStartOrRestart in
+        voiceLaunchGeneration &+= 1
+        let gen = voiceLaunchGeneration
+
+        let isStale = { voiceLaunchGeneration != gen }
+
+        // Tier 2 helper: full clean restart of DoubaoIme.app -> TIS rebind -> refocus -> Right Option x2 -> verify
+        func runFullRestartTier() {
+            guard !isStale() else { return }
+            lastHealthyDoubaoPid = 0
+            lastHealthyDoubaoTime = 0
+            ensureDoubaoServiceReady(forceRestart: true, onProgress: onProgress) { serviceOK, _ in
+                guard !isStale() else { return }
+                guard serviceOK else {
+                    completion(false, "未找到豆包输入法 (/Library/Input Methods/DoubaoIme.app)")
+                    return
+                }
+                ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                    guard !isStale() else { return }
+                    _ = selectDoubaoInputSourceIfNeeded()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                        guard !isStale() else { return }
+                        sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 0.65) { appeared in
+                            guard !isStale() else { return }
+                            if appeared {
+                                completion(true, "已自动重启豆包服务并拉起语音")
+                            } else {
+                                completion(false, "豆包语音未弹出，请检查豆包设置快捷键是否为双击右 ⌥")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // If user explicitly requested force restart from right-click menu, jump straight to Tier 2
+        if forceRestartService {
+            runFullRestartTier()
+            return
+        }
+
+        // Tier 0 (Fast Path): check service -> focus chat box -> Right Option x2 -> verify overlay appeared
+        ensureDoubaoServiceReady(forceRestart: false, onProgress: onProgress) { serviceOK, didStartFresh in
+            guard !isStale() else { return }
             guard serviceOK else {
-                completion(false, "未找到豆包输入法服务 (/Library/Input Methods/DoubaoIme.app)")
+                completion(false, "未找到豆包输入法 (/Library/Input Methods/DoubaoIme.app)")
                 return
             }
 
-            // Stage 2: Force-focus the active app's chat input box
             ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
-                // Re-assert DoubaoIme input source once the text input has focus so IMK attaches cleanly
+                guard !isStale() else { return }
                 _ = selectDoubaoInputSourceIfNeeded()
 
-                let bindDelay: TimeInterval = didStartOrRestart ? 0.14 : 0.06
+                let bindDelay: TimeInterval = didStartFresh ? 0.16 : 0.05
                 DispatchQueue.main.asyncAfter(deadline: .now() + bindDelay) {
-                    // Stage 3: Trigger hardware double-tap Right Option
-                    let singleRightOptionTap = {
-                        postRightOptionFlag(pressed: true)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-                            postRightOptionFlag(pressed: false)
-                        }
+                    guard !isStale() else { return }
+
+                    // If Doubao overlay is already visible right now, no need to tap again
+                    if isDoubaoVoiceOverlayVisible() {
+                        completion(true, "豆包语音已开启 · 再次点击即可发送")
+                        return
                     }
 
-                    singleRightOptionTap()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
-                        singleRightOptionTap()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                            if didStartOrRestart {
+                    sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 0.45) { appeared in
+                        guard !isStale() else { return }
+                        if appeared {
+                            if didStartFresh {
                                 completion(true, "已拉起豆包服务并聚焦 · 正在语音输入")
                             } else if outcome == .refocused {
                                 completion(true, "已聚焦对话框 · 正在语音输入")
                             } else {
                                 completion(true, "豆包语音已启动 · 再次点击即可发送")
                             }
+                            return
+                        }
+
+                        // Tier 1 (Auto-Heal: IMK Rebind): system showed Doubao enabled, but IMK didn't respond!
+                        onProgress?("豆包未响应，正在刷新输入法绑定…")
+                        rebindDoubaoInputSource {
+                            guard !isStale() else { return }
+                            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                                guard !isStale() else { return }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                    guard !isStale() else { return }
+                                    sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 0.48) { appearedAfterRebind in
+                                        guard !isStale() else { return }
+                                        if appearedAfterRebind {
+                                            completion(true, "已自动修复豆包输入法 · 正在语音输入")
+                                            return
+                                        }
+
+                                        // Tier 2 (Auto-Heal: Full Process Restart): DoubaoIme's EventTap/IMK is zombie/dead!
+                                        onProgress?("豆包服务假死，正在自动重启豆包输入法…")
+                                        runFullRestartTier()
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private static func sendRightOptionDoubleTapAndVerify(
+        generation: Int,
+        timeout: TimeInterval,
+        completion: @escaping (Bool) -> Void
+    ) {
+        let singleTap = {
+            postRightOptionFlag(pressed: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                postRightOptionFlag(pressed: false)
+            }
+        }
+
+        singleTap()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
+            guard voiceLaunchGeneration == generation else { return }
+            singleTap()
+
+            let deadline = CACurrentMediaTime() + timeout
+            func checkOverlay() {
+                guard voiceLaunchGeneration == generation else { return }
+                if isDoubaoVoiceOverlayVisible() {
+                    completion(true)
+                    return
+                }
+                if CACurrentMediaTime() >= deadline {
+                    completion(false)
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    checkOverlay()
+                }
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+                checkOverlay()
             }
         }
     }
@@ -982,9 +1091,11 @@ enum KeyInjector {
         }
         for w in list {
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.05 else { continue }
             if let bounds = w[kCGWindowBounds as String] as? [String: CGFloat],
                let width = bounds["Width"], let height = bounds["Height"],
-               width >= 40, height >= 20 {
+               width >= 30, height >= 16 {
                 return true
             }
         }

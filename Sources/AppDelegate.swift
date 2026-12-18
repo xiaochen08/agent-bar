@@ -538,6 +538,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleDoubaoVoiceFinishAndSend() {
         guard !store.isVoiceFinalizing else { return }
+        KeyInjector.cancelPendingVoiceLaunch()
         closePicker()
         withAnimation(.spring(response: 0.26, dampingFraction: 0.76)) {
             store.isVoiceRecording = false
@@ -559,6 +560,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleDoubaoVoiceCancelOnly() {
+        KeyInjector.cancelPendingVoiceLaunch()
         closePicker()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
             store.isVoiceRecording = false

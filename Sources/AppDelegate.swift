@@ -537,15 +537,24 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleDoubaoVoiceFinishAndSend() {
+        guard !store.isVoiceFinalizing else { return }
         closePicker()
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.76)) {
             store.isVoiceRecording = false
+            store.isVoiceFinalizing = true
         }
         KeyInjector.finishDoubaoVoiceAndSend(
             targetApp: tracker.lastExternalApp,
-            autoFocus: store.autoFocusChatInput
+            autoFocus: store.autoFocusChatInput,
+            onProgress: { [weak self] status in
+                self?.store.showToast(status, duration: 2.5)
+            }
         ) { [weak self] ok, msg in
-            self?.store.showToast(msg, isWarning: !ok)
+            guard let self else { return }
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.76)) {
+                self.store.isVoiceFinalizing = false
+            }
+            self.store.showToast(msg, isWarning: !ok)
         }
     }
 
@@ -553,6 +562,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         closePicker()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
             store.isVoiceRecording = false
+            store.isVoiceFinalizing = false
         }
         KeyInjector.cancelDoubaoVoiceOnly()
         store.showToast("已退出语音态")

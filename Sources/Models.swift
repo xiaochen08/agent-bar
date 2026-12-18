@@ -244,6 +244,7 @@ final class CommandStore: ObservableObject {
     @Published var toastIsWarning: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
     @Published var isVoiceRecording: Bool = false
+    @Published var isVoiceFinalizing: Bool = false
     @Published var clipboardPreview: String = ""
     @Published var clipboardHistory: [ClipboardHistoryItem] = []
 

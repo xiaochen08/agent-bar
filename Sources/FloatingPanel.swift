@@ -346,16 +346,43 @@ final class BadgeUIState: ObservableObject {
 
 private struct VoiceActionPillView: View {
     let isRecording: Bool
+    let isFinalizing: Bool
     let isHovered: Bool
     let showBlueSendOnHover: Bool
 
     private var showingSendMode: Bool {
-        isRecording && isHovered && showBlueSendOnHover
+        isRecording && !isFinalizing && isHovered && showBlueSendOnHover
     }
 
     var body: some View {
         ZStack {
-            if !isRecording {
+            if isFinalizing {
+                // Waiting briefly for Doubao's final 1-2 characters to settle before sending
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .colorScheme(.dark)
+                    Text("收尾")
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundStyle(Color.white)
+                .frame(width: 56, height: 28)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.04, green: 0.52, blue: 1.0),
+                                    Color(red: 0.28, green: 0.44, blue: 0.98)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .shadow(color: Color(red: 0.04, green: 0.50, blue: 1.0).opacity(0.32), radius: 5, x: 0, y: 1)
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            } else if !isRecording {
                 // Idle minimalist mic button
                 Image(systemName: "mic.fill")
                     .font(.system(size: 13.0, weight: .medium))
@@ -439,6 +466,7 @@ private struct VoiceActionPillView: View {
         }
         .scaleEffect(isHovered ? 1.04 : 1.0)
         .animation(.spring(response: 0.30, dampingFraction: 0.72), value: isRecording)
+        .animation(.spring(response: 0.24, dampingFraction: 0.74), value: isFinalizing)
         .animation(.spring(response: 0.22, dampingFraction: 0.72), value: showingSendMode)
         .animation(.spring(response: 0.22, dampingFraction: 0.70), value: isHovered)
     }
@@ -791,6 +819,7 @@ struct FloatingBadgeView: View {
                 case .doubaoVoice:
                     VoiceActionPillView(
                         isRecording: store.isVoiceRecording,
+                        isFinalizing: store.isVoiceFinalizing,
                         isHovered: isHovered,
                         showBlueSendOnHover: allowVoiceSendHover
                     )
@@ -940,6 +969,9 @@ struct FloatingBadgeView: View {
                 onDouble: { onPaste(true) }
             )
         case .doubaoVoice:
+            if store.isVoiceFinalizing {
+                return
+            }
             if store.isVoiceRecording {
                 allowVoiceSendHover = false
                 onDoubaoVoiceFinishAndSend()

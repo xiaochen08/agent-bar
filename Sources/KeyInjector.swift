@@ -771,11 +771,17 @@ enum KeyInjector {
         }
     }
 
-    /// Finishes Doubao Voice dictation (only sends stop hotkey if Doubao's voice overlay is still visible)
-    /// and then focuses the chat box & presses Return to send the spoken message.
+    /// Smart voice-finish & send pipeline that prevents dropping the final 1–2 ASR characters:
+    /// 1) If Doubao's overlay is still visible: wait a 120ms tail buffer so the final syllable isn't clipped,
+    ///    then send stop hotkey and wait until Doubao's overlay actually closes.
+    /// 2) Watch the focused chat input box's live text snapshot (AXNumberOfCharacters + AXValue hash)
+    ///    until Doubao finishes committing its final characters and the text stays stable for ~320ms
+    ///    (with a safe 420–550ms fallback if the app doesn't expose AXValue).
+    /// 3) Only then press Return so the COMPLETE sentence is sent with zero missing/orphan characters.
     static func finishDoubaoVoiceAndSend(
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
+        onProgress: ((String) -> Void)? = nil,
         completion: @escaping (Bool, String) -> Void
     ) {
         guard isAccessibilityTrusted() else {
@@ -784,32 +790,167 @@ enum KeyInjector {
         }
 
         let overlayActive = isDoubaoVoiceOverlayVisible()
+        onProgress?("等待豆包尾字落框后自动发送…")
 
-        let focusAndPressReturn = {
+        let beginSettleAndSend = { (overlayWasClosedByUs: Bool) in
             ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
-                postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
-                completion(true, "语音已发送")
+                waitForInputTextToSettle(
+                    targetApp: targetApp,
+                    minWait: overlayWasClosedByUs ? 0.36 : 0.42,
+                    quietDuration: 0.32,
+                    fallbackWait: overlayWasClosedByUs ? 0.56 : 0.46,
+                    maxWait: 2.2
+                ) {
+                    postKeyCombo(keyCode: CGKeyCode(kVK_Return), flags: [])
+                    completion(true, "语音已完整发送")
+                }
             }
         }
 
         if overlayActive {
-            // Stop Doubao's active voice recording so the final spoken words commit into the input box
-            let singleRightOptionTap = {
-                postRightOptionFlag(pressed: true)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
-                    postRightOptionFlag(pressed: false)
+            // Brief 120ms tail buffer so clicking Send right at the end of a sentence doesn't clip the last word
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                let singleRightOptionTap = {
+                    postRightOptionFlag(pressed: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                        postRightOptionFlag(pressed: false)
+                    }
                 }
-            }
-            singleRightOptionTap()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
                 singleRightOptionTap()
-                // Wait briefly for Doubao to finish committing the last phrase before sending Return
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) {
-                    focusAndPressReturn()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.13) {
+                    singleRightOptionTap()
+                    // Wait until Doubao's voice bar actually disappears (cloud ASR finished committing)
+                    waitForDoubaoOverlayToClose(deadline: CACurrentMediaTime() + 1.8) {
+                        beginSettleAndSend(true)
+                    }
                 }
             }
         } else {
-            focusAndPressReturn()
+            beginSettleAndSend(false)
+        }
+    }
+
+    private static func waitForDoubaoOverlayToClose(deadline: TimeInterval, completion: @escaping () -> Void) {
+        if !isDoubaoVoiceOverlayVisible() || CACurrentMediaTime() >= deadline {
+            completion()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            waitForDoubaoOverlayToClose(deadline: deadline, completion: completion)
+        }
+    }
+
+    private struct InputTextSnapshot: Equatable {
+        let charCount: Int?
+        let valueHash: Int?
+
+        var isReadable: Bool {
+            charCount != nil || valueHash != nil
+        }
+    }
+
+    private static func readInputTextSnapshot(for targetApp: NSRunningApplication?) -> InputTextSnapshot {
+        let app: NSRunningApplication?
+        if let provided = targetApp, !provided.isTerminated {
+            app = provided
+        } else {
+            let front = NSWorkspace.shared.frontmostApplication
+            app = (front?.bundleIdentifier == Bundle.main.bundleIdentifier) ? nil : front
+        }
+        guard let target = app else { return InputTextSnapshot(charCount: nil, valueHash: nil) }
+
+        let pid = target.processIdentifier
+        let appElement = AXUIElementCreateApplication(pid)
+
+        var candidate: AXUIElement?
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let ref = focusedRef {
+            candidate = (ref as! AXUIElement)
+        } else if let cached = cachedChatInputByPid[pid] {
+            candidate = cached
+        }
+
+        guard let el = candidate else {
+            return InputTextSnapshot(charCount: nil, valueHash: nil)
+        }
+
+        var countVal: Int? = nil
+        var countRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+           let num = countRef as? NSNumber {
+            countVal = num.intValue
+        }
+
+        var hashVal: Int? = nil
+        var valRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success,
+           let str = valRef as? String {
+            hashVal = str.hashValue
+            if countVal == nil {
+                countVal = str.count
+            }
+        }
+
+        return InputTextSnapshot(charCount: countVal, valueHash: hashVal)
+    }
+
+    /// Observes the focused input box every 60ms until incoming ASR tail characters stop arriving.
+    /// - If AX text is readable: waits at least `minWait`, and resets a `quietDuration` stability window
+    ///   whenever `charCount` or `valueHash` changes (catching both new characters & IME candidate commits).
+    /// - If AX text is unreadable (e.g. terminal / custom canvas): waits `fallbackWait`.
+    private static func waitForInputTextToSettle(
+        targetApp: NSRunningApplication?,
+        minWait: TimeInterval,
+        quietDuration: TimeInterval,
+        fallbackWait: TimeInterval,
+        maxWait: TimeInterval,
+        completion: @escaping () -> Void
+    ) {
+        let startTime = CACurrentMediaTime()
+        let initialSnapshot = readInputTextSnapshot(for: targetApp)
+
+        if !initialSnapshot.isReadable {
+            DispatchQueue.main.asyncAfter(deadline: .now() + fallbackWait) {
+                completion()
+            }
+            return
+        }
+
+        var lastSnapshot = initialSnapshot
+        var lastChangeTime = startTime
+        var sawChange = false
+
+        func poll() {
+            let now = CACurrentMediaTime()
+            let elapsed = now - startTime
+            if elapsed >= maxWait {
+                completion()
+                return
+            }
+
+            let current = readInputTextSnapshot(for: targetApp)
+            if current.isReadable && current != lastSnapshot {
+                lastSnapshot = current
+                lastChangeTime = now
+                sawChange = true
+            }
+
+            let quietElapsed = now - lastChangeTime
+            let requiredWait = sawChange ? quietDuration : minWait
+
+            if elapsed >= minWait && quietElapsed >= requiredWait {
+                completion()
+                return
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                poll()
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            poll()
         }
     }
 

@@ -720,12 +720,13 @@ enum KeyInjector {
     private static let doubaoImeBundleId = "com.bytedance.inputmethod.doubaoime"
     private static let doubaoImeSourceId = "com.bytedance.inputmethod.doubaoime.pinyin"
 
-    /// Closed-loop, self-healing 3-tier Doubao Voice launch pipeline:
-    ///   - Tier 0 (Fast Path): Ensure DoubaoIme running + selected -> focus chat box -> Right Option x2 -> VERIFY overlay appeared.
-    ///   - Tier 1 (Auto-Rebind): If overlay did NOT appear within 450ms (ghost/stale IMK), cycle ABC -> DoubaoIme, refocus, retry & verify.
-    ///   - Tier 2 (Auto-Restart): If STILL no overlay (dead CGEventTap / zombie DoubaoIme after sleep), restart DoubaoIme.app cleanly,
-    ///     rebind TIS input source, refocus chat box, retry & verify.
-    /// Never silently fakes success: if all tiers fail, returns ok=false so the waveform resets cleanly.
+    /// Closed-loop, macOS-native InputMethodKit Doubao Voice launcher:
+    ///   - NEVER launches DoubaoIme.app via NSWorkspace.openApplication (which creates a broken orphan process
+    ///     disconnected from macOS imklaunchagent!). Instead, always lets macOS imklaunchagent spawn/bind
+    ///     DoubaoIme cleanly via TISSelectInputSource(com.bytedance.inputmethod.doubaoime.pinyin).
+    ///   - Tier 0 (Fast Path): Ensure DoubaoIme is running & selected via TIS -> focus chat box -> Right Option x2 -> verify up to 0.90s.
+    ///   - Tier 1 (Clean IMK Respawn): If Doubao truly failed to appear after 0.90s (zombie/stale EventTap),
+    ///     switch to ABC -> terminate stale DoubaoIme -> focus chat box -> select Doubao via TIS (imklaunchagent respawns it cleanly!) -> retry & verify up to 1.0s.
     static func triggerDoubaoVoice(
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
@@ -740,102 +741,77 @@ enum KeyInjector {
 
         voiceLaunchGeneration &+= 1
         let gen = voiceLaunchGeneration
-
         let isStale = { voiceLaunchGeneration != gen }
 
-        // Tier 2 helper: full clean restart of DoubaoIme.app -> TIS rebind -> refocus -> Right Option x2 -> verify
-        func runFullRestartTier() {
+        logVoice("triggerDoubaoVoice start (forceRestart=\(forceRestartService), existingPid=\(runningDoubaoImeApp()?.processIdentifier ?? 0), tisDoubao=\(isDoubaoInputSourceActive()))")
+
+        func runNativeIMKRespawn(reasonToast: String) {
             guard !isStale() else { return }
             lastHealthyDoubaoPid = 0
             lastHealthyDoubaoTime = 0
-            ensureDoubaoServiceReady(forceRestart: true, onProgress: onProgress) { serviceOK, _ in
+            onProgress?(reasonToast)
+            logVoice("runNativeIMKRespawn: \(reasonToast)")
+
+            respawnDoubaoViaIMK(targetApp: targetApp, autoFocus: autoFocus) { ready in
                 guard !isStale() else { return }
-                guard serviceOK else {
-                    completion(false, "未找到豆包输入法 (/Library/Input Methods/DoubaoIme.app)")
+                guard ready else {
+                    logVoice("runNativeIMKRespawn FAILED: DoubaoIme did not respawn via imklaunchagent")
+                    completion(false, "豆包输入法未能拉起，请在系统设置→键盘→输入法中确认已添加豆包输入法")
                     return
                 }
-                ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                logVoice("runNativeIMKRespawn ready (newPid=\(runningDoubaoImeApp()?.processIdentifier ?? 0)), sending Right Option x2")
+                sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 1.0) { appeared in
                     guard !isStale() else { return }
-                    _ = selectDoubaoInputSourceIfNeeded()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                        guard !isStale() else { return }
-                        sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 0.65) { appeared in
-                            guard !isStale() else { return }
-                            if appeared {
-                                completion(true, "已自动重启豆包服务并拉起语音")
-                            } else {
-                                completion(false, "豆包语音未弹出，请检查豆包设置快捷键是否为双击右 ⌥")
-                            }
-                        }
+                    logVoice("runNativeIMKRespawn verify appeared=\(appeared)")
+                    if appeared {
+                        completion(true, "已重启豆包输入法并拉起语音")
+                    } else {
+                        completion(false, "豆包输入法已就绪但语音未弹出，请确认豆包快捷键为双击右 ⌥")
                     }
                 }
             }
         }
 
-        // If user explicitly requested force restart from right-click menu, jump straight to Tier 2
         if forceRestartService {
-            runFullRestartTier()
+            runNativeIMKRespawn(reasonToast: "正在通过系统输入法服务重启豆包…")
             return
         }
 
-        // Tier 0 (Fast Path): check service -> focus chat box -> Right Option x2 -> verify overlay appeared
-        ensureDoubaoServiceReady(forceRestart: false, onProgress: onProgress) { serviceOK, didStartFresh in
+        // If DoubaoIme is not running at all, wake it cleanly via macOS imklaunchagent (TISSelectInputSource)
+        if runningDoubaoImeApp() == nil {
+            runNativeIMKRespawn(reasonToast: "正在拉起豆包输入法服务…")
+            return
+        }
+
+        // Fast Path: DoubaoIme is already running
+        ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
             guard !isStale() else { return }
-            guard serviceOK else {
-                completion(false, "未找到豆包输入法 (/Library/Input Methods/DoubaoIme.app)")
-                return
-            }
+            let switchedSource = selectDoubaoInputSourceIfNeeded()
+            let bindDelay: TimeInterval = switchedSource ? 0.16 : 0.05
 
-            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { outcome in
+            DispatchQueue.main.asyncAfter(deadline: .now() + bindDelay) {
                 guard !isStale() else { return }
-                _ = selectDoubaoInputSourceIfNeeded()
 
-                let bindDelay: TimeInterval = didStartFresh ? 0.16 : 0.05
-                DispatchQueue.main.asyncAfter(deadline: .now() + bindDelay) {
+                if isDoubaoVoiceOverlayVisible() {
+                    logVoice("Fast path: overlay already visible")
+                    completion(true, "豆包语音已开启 · 再次点击即可发送")
+                    return
+                }
+
+                sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 0.90) { appeared in
                     guard !isStale() else { return }
-
-                    // If Doubao overlay is already visible right now, no need to tap again
-                    if isDoubaoVoiceOverlayVisible() {
-                        completion(true, "豆包语音已开启 · 再次点击即可发送")
+                    logVoice("Fast path verify appeared=\(appeared) (pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0))")
+                    if appeared {
+                        if outcome == .refocused {
+                            completion(true, "已聚焦对话框 · 正在语音输入")
+                        } else {
+                            completion(true, "豆包语音已启动 · 再次点击即可发送")
+                        }
                         return
                     }
 
-                    sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 0.45) { appeared in
-                        guard !isStale() else { return }
-                        if appeared {
-                            if didStartFresh {
-                                completion(true, "已拉起豆包服务并聚焦 · 正在语音输入")
-                            } else if outcome == .refocused {
-                                completion(true, "已聚焦对话框 · 正在语音输入")
-                            } else {
-                                completion(true, "豆包语音已启动 · 再次点击即可发送")
-                            }
-                            return
-                        }
-
-                        // Tier 1 (Auto-Heal: IMK Rebind): system showed Doubao enabled, but IMK didn't respond!
-                        onProgress?("豆包未响应，正在刷新输入法绑定…")
-                        rebindDoubaoInputSource {
-                            guard !isStale() else { return }
-                            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
-                                guard !isStale() else { return }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                    guard !isStale() else { return }
-                                    sendRightOptionDoubleTapAndVerify(generation: gen, timeout: 0.48) { appearedAfterRebind in
-                                        guard !isStale() else { return }
-                                        if appearedAfterRebind {
-                                            completion(true, "已自动修复豆包输入法 · 正在语音输入")
-                                            return
-                                        }
-
-                                        // Tier 2 (Auto-Heal: Full Process Restart): DoubaoIme's EventTap/IMK is zombie/dead!
-                                        onProgress?("豆包服务假死，正在自动重启豆包输入法…")
-                                        runFullRestartTier()
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // Overlay did not appear within 0.90s -> clean macOS IMK respawn (ABC -> terminate -> focus -> select Doubao)
+                    runNativeIMKRespawn(reasonToast: "豆包未响应，正在自动重置输入法并重试…")
                 }
             }
         }
@@ -1139,86 +1115,70 @@ enum KeyInjector {
         return ok
     }
 
-    private static func ensureDoubaoServiceReady(
-        forceRestart: Bool,
-        onProgress: ((String) -> Void)?,
-        completion: @escaping (Bool, Bool) -> Void
+    /// Properly restarts/spawns DoubaoIme via macOS imklaunchagent:
+    /// 1) Switch to ASCII (ABC)
+    /// 2) Terminate stale DoubaoIme (if any) and wait until exited
+    /// 3) Focus the target chat input box
+    /// 4) Select DoubaoIme via TISSelectInputSource -> macOS imklaunchagent spawns a fresh properly-bound server!
+    /// 5) Wait until the fresh DoubaoIme process finishes launching + warm-up beat.
+    private static func respawnDoubaoViaIMK(
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
+        completion: @escaping (Bool) -> Void
     ) {
+        guard let doubaoSource = findDoubaoTISInputSource() else {
+            completion(false)
+            return
+        }
+
+        // Step 1: Switch away to ASCII first so macOS releases the old IMK session cleanly
+        if let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
+            TISSelectInputSource(ascii)
+        }
+
         let existing = runningDoubaoImeApp()
-        let needsLaunch: Bool
+        let proceedAfterStop = {
+            // Step 3: Focus target chat box BEFORE selecting Doubao so imklaunchagent binds directly to it
+            ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus) { _ in
+                // Step 4: Select Doubao via TIS -> macOS imklaunchagent spawns & registers DoubaoIme properly!
+                TISSelectInputSource(doubaoSource)
 
-        if forceRestart {
-            needsLaunch = true
-        } else if let app = existing {
-            needsLaunch = !isDoubaoImeResponsive(app)
-        } else {
-            needsLaunch = true
-        }
-
-        if !needsLaunch {
-            let switchedSource = selectDoubaoInputSourceIfNeeded()
-            let wait: TimeInterval = switchedSource ? 0.12 : 0.0
-            DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
-                completion(true, false)
-            }
-            return
-        }
-
-        guard let appURL = findDoubaoImeAppURL() else {
-            // Even if DoubaoIme.app isn't installed in standard paths, allow fallback if source exists
-            if selectDoubaoInputSourceIfNeeded() || isDoubaoInputSourceActive() {
-                completion(true, false)
-            } else {
-                completion(false, false)
-            }
-            return
-        }
-
-        onProgress?(forceRestart ? "正在重启豆包输入法服务…" : "正在拉起豆包输入法服务…")
-
-        let launchFresh = {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
-            config.addsToRecentItems = false
-            config.hides = true
-
-            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in
-                DispatchQueue.main.async {
-                    waitForDoubaoImeReady(deadline: CACurrentMediaTime() + 2.5) { ready in
-                        guard ready else {
-                            completion(false, false)
-                            return
+                // Step 5: Wait for imklaunchagent-spawned DoubaoIme process to finish launching
+                waitForDoubaoImeReady(deadline: CACurrentMediaTime() + 2.6) { ready in
+                    if ready {
+                        // Give DoubaoIme's IMK controller & Right-Option hotkey listener 420ms to initialize
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
+                            completion(true)
                         }
-                        // Cycle ASCII -> DoubaoIme so macOS TextInputMenuAgent & IMKServer perform a fresh bind
-                        rebindDoubaoInputSource {
-                            completion(true, true)
-                        }
+                    } else {
+                        completion(false)
                     }
                 }
             }
         }
 
         if let stale = existing {
-            stale.terminate()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
-                if !stale.isTerminated {
-                    stale.forceTerminate()
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    launchFresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                stale.terminate()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    if !stale.isTerminated {
+                        stale.forceTerminate()
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        proceedAfterStop()
+                    }
                 }
             }
         } else {
-            launchFresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                proceedAfterStop()
+            }
         }
     }
 
     private static func waitForDoubaoImeReady(deadline: TimeInterval, completion: @escaping (Bool) -> Void) {
         if let app = runningDoubaoImeApp(), app.isFinishedLaunching {
-            // Give IMKServer & hotkey listener a short warm-up beat after launch
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                completion(true)
-            }
+            completion(true)
             return
         }
         if CACurrentMediaTime() >= deadline {
@@ -1227,6 +1187,24 @@ enum KeyInjector {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             waitForDoubaoImeReady(deadline: deadline, completion: completion)
+        }
+    }
+
+    private static func logVoice(_ message: String) {
+        let logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/agent-bar/voice.log")
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(ts)] \(message)\n"
+        DispatchQueue.global(qos: .utility).async {
+            let dir = logURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var existing = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+            existing.append(line)
+            let lines = existing.components(separatedBy: .newlines)
+            if lines.count > 60 {
+                existing = lines.suffix(50).joined(separator: "\n") + "\n"
+            }
+            try? existing.write(to: logURL, atomically: true, encoding: .utf8)
         }
     }
 

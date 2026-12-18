@@ -20,6 +20,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastAnchorFrame: CGRect?
     private var latestCapsuleFrameInCanvas: CGRect = .zero
     private var latestPromptTriggerFrameInCanvas: CGRect = .zero
+    private var lastKnownExpandedCapsuleWidth: CGFloat = 0
+    private var lastExpandedWidthSignature: Int = 0
 
     private var hoverSamplerTimer: Timer?
     // Zero-allocation fixed 4-slot ring buffer for 60Hz hover velocity sampling
@@ -140,6 +142,15 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateCapsuleHitRect(fromSwiftUIRect swiftUIRect: CGRect) {
         guard swiftUIRect.width > 10, swiftUIRect.height > 10 else { return }
         latestCapsuleFrameInCanvas = swiftUIRect
+        if uiState.isExpanded && swiftUIRect.width > 180 {
+            let sig = expandedLayoutSignature()
+            if sig != lastExpandedWidthSignature {
+                lastExpandedWidthSignature = sig
+                lastKnownExpandedCapsuleWidth = swiftUIRect.width
+            } else if swiftUIRect.width > lastKnownExpandedCapsuleWidth {
+                lastKnownExpandedCapsuleWidth = swiftUIRect.width
+            }
+        }
         rebuildActiveHitRects()
     }
 
@@ -148,47 +159,94 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildActiveHitRects()
     }
 
-    private func rebuildActiveHitRects() {
-        var rects: [CGRect] = []
-        let cushion: CGFloat = 1
+    @inline(__always)
+    private func expandedLayoutSignature() -> Int {
+        store.expandedTrayCommands.count * 31
+            + store.restingSlots.count * 7
+            + (store.isVoiceRecording ? 1 : 0)
+    }
 
+    @inline(__always)
+    private func swiftUIToCanvasAppKitRect(_ swiftUIRect: CGRect) -> CGRect {
+        let appKitY = canvasSize.height - swiftUIRect.maxY
+        return CGRect(
+            x: swiftUIRect.minX,
+            y: appKitY,
+            width: swiftUIRect.width,
+            height: swiftUIRect.height
+        )
+    }
+
+    /// Single source of truth for all currently active interactive UI regions in AppKit canvas coordinates (bottom-left origin).
+    /// Includes a frame-1 layout fallback for the hover-revealed "提示词" trigger pill before SwiftUI's preference callback arrives.
+    private func activeCanvasUIRects() -> (capsule: CGRect?, promptTrigger: CGRect?) {
+        let capsuleRect: CGRect?
         if latestCapsuleFrameInCanvas.width > 10, latestCapsuleFrameInCanvas.height > 10 {
-            let appKitY = canvasSize.height - latestCapsuleFrameInCanvas.maxY
-            rects.append(CGRect(
-                x: max(0, latestCapsuleFrameInCanvas.minX - cushion),
-                y: max(0, appKitY - cushion),
-                width: min(canvasSize.width, latestCapsuleFrameInCanvas.width + cushion * 2),
-                height: min(canvasSize.height, latestCapsuleFrameInCanvas.height + cushion * 2)
-            ))
+            capsuleRect = swiftUIToCanvasAppKitRect(latestCapsuleFrameInCanvas)
+        } else {
+            capsuleRect = nil
         }
 
-        if (uiState.isExpanded || uiState.isPromptDrawerOpen),
-           latestPromptTriggerFrameInCanvas.width > 10,
-           latestPromptTriggerFrameInCanvas.height > 10 {
-            let promptAppKitY = canvasSize.height - latestPromptTriggerFrameInCanvas.maxY
-            // Include the tiny 7pt vertical bridge between capsule top and prompt trigger pill
-            // strictly within the prompt pill's X-span so moving up to click "提示词" feels seamless.
-            let bridgeBottom = max(0, promptAppKitY - 9)
-            let bridgeTop = min(canvasSize.height, promptAppKitY + latestPromptTriggerFrameInCanvas.height + cushion)
-            rects.append(CGRect(
-                x: max(0, latestPromptTriggerFrameInCanvas.minX - 2),
-                y: bridgeBottom,
-                width: min(canvasSize.width, latestPromptTriggerFrameInCanvas.width + 4),
-                height: max(0, bridgeTop - bridgeBottom)
-            ))
+        let promptRect: CGRect?
+        if uiState.isExpanded || uiState.isPromptDrawerOpen {
+            if latestPromptTriggerFrameInCanvas.width > 10, latestPromptTriggerFrameInCanvas.height > 10 {
+                promptRect = swiftUIToCanvasAppKitRect(latestPromptTriggerFrameInCanvas)
+            } else if let cap = capsuleRect {
+                // Exact VStack(spacing: 7) frame-1 layout prediction so flicking upward on frame 1 never collapses!
+                let estW: CGFloat = store.fixedPrompts.isEmpty ? 76 : 92
+                let estH: CGFloat = 26
+                let estX = store.expandDirection == .left ? (cap.maxX - estW) : cap.minX
+                let estY = min(canvasSize.height - estH, cap.maxY + 7)
+                promptRect = CGRect(x: estX, y: estY, width: estW, height: estH)
+            } else {
+                promptRect = nil
+            }
+        } else {
+            promptRect = nil
+        }
+
+        return (capsuleRect, promptRect)
+    }
+
+    private func rebuildActiveHitRects() {
+        let regions = activeCanvasUIRects()
+        var rects: [CGRect] = []
+        rects.reserveCapacity(3)
+        let cushion: CGFloat = 1
+
+        func clampToCanvas(_ r: CGRect) -> CGRect {
+            let minX = max(0, r.minX)
+            let minY = max(0, r.minY)
+            let maxX = min(canvasSize.width, r.maxX)
+            let maxY = min(canvasSize.height, r.maxY)
+            return CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+        }
+
+        if let cap = regions.capsule {
+            rects.append(clampToCanvas(cap.insetBy(dx: -cushion, dy: -cushion)))
+        }
+        if let prompt = regions.promptTrigger {
+            rects.append(clampToCanvas(prompt.insetBy(dx: -cushion, dy: -cushion)))
+        }
+        if let cap = regions.capsule, let prompt = regions.promptTrigger,
+           let bridge = MultiRegionHoverSolver.adjacentBridgeRect(between: cap, and: prompt) {
+            rects.append(clampToCanvas(bridge))
         }
 
         hostingView.activeHitRects = rects
     }
 
-    // MARK: - Precision 60Hz Directional Hover Intent Sampler
+    // MARK: - Precision 60Hz Generalized Multi-Region Directional Hover Intent Sampler
 
     private func setupDirectionalHoverHooks() {
         uiState.onExpandedStateChanged = { [weak self] expanded in
+            guard let self else { return }
+            self.lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
+            self.rebuildActiveHitRects()
             if expanded {
-                self?.startMouseIntentMonitoring()
+                self.startMouseIntentMonitoring()
             } else {
-                self?.stopMouseIntentMonitoring()
+                self.stopMouseIntentMonitoring()
             }
         }
 
@@ -210,11 +268,13 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         uiState.isContextMenuOpen = true
         uiState.cancelPendingCollapse()
         outsideSinceTime = nil
+        lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     }
 
     @objc private func handleMenuEndTracking() {
         uiState.isContextMenuOpen = false
         outsideSinceTime = nil
+        lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     }
 
     private func startMouseIntentMonitoring() {
@@ -225,7 +285,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sampleRingTime = (now, now, now, now)
         sampleRingCount = 1
         sampleRingHead = 0
-        lastSampledPos = startPos
+        lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         outsideSinceTime = nil
 
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
@@ -242,6 +302,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hoverSamplerTimer = nil
         sampleRingCount = 0
         outsideSinceTime = nil
+        lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     }
 
     @inline(__always)
@@ -276,6 +337,80 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if sampleRingCount < 4 { sampleRingCount += 1 }
     }
 
+    /// Computes all active visible UI regions and their projected animation targets in global AppKit screen coordinates.
+    private func activeScreenHoverTargets() -> (visible: [CGRect], targets: [MultiRegionHoverSolver.TargetRegion]) {
+        let origin = barPanel.frame.origin
+        let localRegions = activeCanvasUIRects()
+
+        var visible: [CGRect] = []
+        var targets: [MultiRegionHoverSolver.TargetRegion] = []
+        visible.reserveCapacity(2)
+        targets.reserveCapacity(2)
+
+        if let localCap = localRegions.capsule {
+            let capScreen = localCap.offsetBy(dx: origin.x, dy: origin.y)
+            visible.append(capScreen)
+
+            // Predict the real final expanded width while the spring animation is still growing
+            let sig = expandedLayoutSignature()
+            if sig != lastExpandedWidthSignature {
+                lastExpandedWidthSignature = sig
+                lastKnownExpandedCapsuleWidth = 0
+            }
+            let fallbackExpandedWidth = min(
+                canvasSize.width - 24,
+                max(
+                    capScreen.width + 140,
+                    CGFloat(store.restingSlots.count) * 44
+                        + CGFloat(store.expandedTrayCommands.count) * 66
+                        + 96
+                )
+            )
+            let expectedExpandedWidth = lastKnownExpandedCapsuleWidth > 180
+                ? lastKnownExpandedCapsuleWidth
+                : fallbackExpandedWidth
+
+            if capScreen.width < expectedExpandedWidth - 8 {
+                let projected: CGRect
+                let growthDir: CGVector
+                if store.expandDirection == .right {
+                    let maxW = min(expectedExpandedWidth, (barPanel.frame.maxX - 12) - capScreen.minX)
+                    projected = CGRect(x: capScreen.minX, y: capScreen.minY, width: max(capScreen.width, maxW), height: capScreen.height)
+                    growthDir = CGVector(dx: 1, dy: 0)
+                } else {
+                    let maxW = min(expectedExpandedWidth, capScreen.maxX - (barPanel.frame.minX + 12))
+                    let w = max(capScreen.width, maxW)
+                    projected = CGRect(x: capScreen.maxX - w, y: capScreen.minY, width: w, height: capScreen.height)
+                    growthDir = CGVector(dx: -1, dy: 0)
+                }
+                targets.append(MultiRegionHoverSolver.TargetRegion(
+                    exactRect: capScreen,
+                    projectedRect: projected,
+                    growthDir: growthDir
+                ))
+            } else {
+                targets.append(MultiRegionHoverSolver.TargetRegion(
+                    exactRect: capScreen,
+                    projectedRect: capScreen,
+                    growthDir: .zero
+                ))
+            }
+        }
+
+        if let localPrompt = localRegions.promptTrigger {
+            let promptScreen = localPrompt.offsetBy(dx: origin.x, dy: origin.y)
+            visible.append(promptScreen)
+            let isAppearing = latestPromptTriggerFrameInCanvas.width <= 10
+            targets.append(MultiRegionHoverSolver.TargetRegion(
+                exactRect: promptScreen,
+                projectedRect: promptScreen,
+                growthDir: isAppearing ? CGVector(dx: 0, dy: 1) : .zero
+            ))
+        }
+
+        return (visible, targets)
+    }
+
     private func sampleDirectionalHoverIntent() {
         guard uiState.isExpanded,
               !uiState.isLockedOpen,
@@ -285,11 +420,12 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
               NSEvent.pressedMouseButtons == 0,
               latestCapsuleFrameInCanvas.width > 10 else {
             outsideSinceTime = nil
+            lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
             return
         }
 
         let pos = NSEvent.mouseLocation
-        // Ultra-fast early exit (~10ns) when pointer hasn't moved and we're already inside the capsule
+        // Ultra-fast early exit (~10ns) when pointer hasn't moved and we're already inside an active UI region
         if pos == lastSampledPos && outsideSinceTime == nil {
             return
         }
@@ -298,7 +434,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = CACurrentMediaTime()
         pushRingSample(pos: pos, time: now)
 
-        // Pick oldest sample within ~55ms window with zero heap allocations
+        // Pick oldest sample within ~65ms window with zero heap allocations
         var refPos = pos
         for offset in stride(from: sampleRingCount - 1, through: 0, by: -1) {
             let idx = (sampleRingHead - offset + 4) & 3
@@ -308,64 +444,48 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        let dx = pos.x - refPos.x
-        let dy = pos.y - refPos.y
+        let velocity = CGVector(dx: pos.x - refPos.x, dy: pos.y - refPos.y)
+        let speed = hypot(velocity.dx, velocity.dy)
+        let (visibleRects, targetRegions) = activeScreenHoverTargets()
 
-        let appKitLocalY = canvasSize.height - latestCapsuleFrameInCanvas.maxY
-        let capsuleRect = CGRect(
-            x: barPanel.frame.minX + latestCapsuleFrameInCanvas.minX,
-            y: barPanel.frame.minY + appKitLocalY,
-            width: latestCapsuleFrameInCanvas.width,
-            height: latestCapsuleFrameInCanvas.height
-        )
-
-        if capsuleRect.contains(pos) {
-            outsideSinceTime = nil
-            uiState.cancelPendingCollapse()
-            return
-        }
-
-        // Also keep open when cursor moves up into the hover-revealed "固定提示词" trigger pill (plus its 8pt bridge)
-        if latestPromptTriggerFrameInCanvas.width > 10, latestPromptTriggerFrameInCanvas.height > 10 {
-            let promptLocalY = canvasSize.height - latestPromptTriggerFrameInCanvas.maxY
-            let promptBridgeRect = CGRect(
-                x: barPanel.frame.minX + latestPromptTriggerFrameInCanvas.minX - 4,
-                y: barPanel.frame.minY + max(0, promptLocalY - 10),
-                width: latestPromptTriggerFrameInCanvas.width + 8,
-                height: latestPromptTriggerFrameInCanvas.height + 12
-            )
-            if promptBridgeRect.contains(pos) {
+        // Step 1: Cursor inside ANY visible UI region (with 2pt visual border cushion)
+        for rect in visibleRects {
+            if rect.insetBy(dx: -2, dy: -2).contains(pos) {
                 outsideSinceTime = nil
                 uiState.cancelPendingCollapse()
                 return
             }
         }
 
+        // Step 2: Cursor inside ANY seamless bridge between adjacent UI regions (e.g. 7pt vertical gap to "提示词")
+        if visibleRects.count >= 2 {
+            for i in 0..<(visibleRects.count - 1) {
+                for j in (i + 1)..<visibleRects.count {
+                    if let bridge = MultiRegionHoverSolver.adjacentBridgeRect(between: visibleRects[i], and: visibleRects[j]),
+                       bridge.contains(pos) {
+                        outsideSinceTime = nil
+                        uiState.cancelPendingCollapse()
+                        return
+                    }
+                }
+            }
+        }
+
+        // Step 3: Cursor is outside all UI regions — check generalized multi-region directional intent!
         if outsideSinceTime == nil {
             outsideSinceTime = now
         }
         let elapsedOutside = now - (outsideSinceTime ?? now)
 
-        let tightVerticalBand = (pos.y >= capsuleRect.minY - 8 && pos.y <= capsuleRect.maxY + 8)
-        let isHorizontalIntent: Bool
+        let aimingAtUI = MultiRegionHoverSolver.isAimingTowardAnyRegion(
+            pos: pos,
+            velocity: velocity,
+            speed: speed,
+            regions: targetRegions,
+            elapsedOutside: elapsedOutside
+        )
 
-        if store.expandDirection == .right {
-            let effectiveMaxX = capsuleRect.width < 260
-                ? max(capsuleRect.maxX + 4, barPanel.frame.minX + canvasSize.width - 12)
-                : capsuleRect.maxX + 4
-            let withinHorizontalSpan = (pos.x >= capsuleRect.minX && pos.x <= effectiveMaxX)
-            let activelyMovingRight = (dx > 1.2 && dx > abs(dy) * 1.35)
-            isHorizontalIntent = tightVerticalBand && withinHorizontalSpan && activelyMovingRight
-        } else {
-            let effectiveMinX = capsuleRect.width < 260
-                ? min(capsuleRect.minX - 4, barPanel.frame.minX + 12)
-                : capsuleRect.minX - 4
-            let withinHorizontalSpan = (pos.x <= capsuleRect.maxX && pos.x >= effectiveMinX)
-            let activelyMovingLeft = (dx < -1.2 && (-dx) > abs(dy) * 1.35)
-            isHorizontalIntent = tightVerticalBand && withinHorizontalSpan && activelyMovingLeft
-        }
-
-        if isHorizontalIntent && elapsedOutside < 0.22 {
+        if aimingAtUI {
             uiState.cancelPendingCollapse()
         } else {
             uiState.scheduleCollapse(after: 0.025)
@@ -714,6 +834,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             drawer.orderOut(nil)
             promptDrawerPanel = nil
         }
+        outsideSinceTime = nil
+        lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         rebuildActiveHitRects()
     }
 
@@ -778,6 +900,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             picker.orderOut(nil)
             pickerPanel = nil
         }
+        outsideSinceTime = nil
+        lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
     }
 
     // MARK: - Menu Bar Status Item
@@ -1044,6 +1168,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if isUserHidden {
             barPanel.orderOut(nil)
             closePicker()
+            closePromptDrawer()
         } else {
             barPanel.orderFrontRegardless()
         }
@@ -1163,5 +1288,230 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuQuit() {
         NSApp.terminate(nil)
+    }
+}
+
+// MARK: - Generalized Multi-Region UI Hover & Directional Intent Solver
+
+/// Direction-agnostic 2D geometry engine for multi-region floating UI hover retention.
+/// Handles arbitrary combinations of active UI regions (horizontal, vertical, stacked, L-shaped, diagonal)
+/// using exact AABB containment, automatic inter-region gap bridging, convex outward-normal rejection,
+/// and adaptive-cone 2D slab ray-AABB intersection.
+private enum MultiRegionHoverSolver {
+    struct TargetRegion {
+        let exactRect: CGRect
+        /// Projected final footprint while a region is animating open; equals `exactRect` once settled.
+        let projectedRect: CGRect
+        /// Unit growth vector while animating (e.g. `(1, 0)` for rightward spring); `.zero` when static.
+        let growthDir: CGVector
+    }
+
+    /// Computes a tight seamless bridge rect strictly connecting two adjacent UI regions
+    /// separated by a small layout gap (`<= maxGap`) with overlapping span on the orthogonal axis.
+    static func adjacentBridgeRect(
+        between a: CGRect,
+        and b: CGRect,
+        maxGap: CGFloat = 14,
+        lateralPad: CGFloat = 3
+    ) -> CGRect? {
+        // Vertical stack (one region directly above/below the other)
+        let overlapMinX = max(a.minX, b.minX)
+        let overlapMaxX = min(a.maxX, b.maxX)
+        if overlapMaxX > overlapMinX {
+            let gapBAboveA = b.minY - a.maxY
+            if gapBAboveA >= -2 && gapBAboveA <= maxGap {
+                return CGRect(
+                    x: overlapMinX - lateralPad,
+                    y: a.maxY - 2,
+                    width: (overlapMaxX - overlapMinX) + lateralPad * 2,
+                    height: max(0, gapBAboveA) + 4
+                )
+            }
+            let gapAAboveB = a.minY - b.maxY
+            if gapAAboveB >= -2 && gapAAboveB <= maxGap {
+                return CGRect(
+                    x: overlapMinX - lateralPad,
+                    y: b.maxY - 2,
+                    width: (overlapMaxX - overlapMinX) + lateralPad * 2,
+                    height: max(0, gapAAboveB) + 4
+                )
+            }
+        }
+
+        // Horizontal adjacency (side-by-side)
+        let overlapMinY = max(a.minY, b.minY)
+        let overlapMaxY = min(a.maxY, b.maxY)
+        if overlapMaxY > overlapMinY {
+            let gapBRightOfA = b.minX - a.maxX
+            if gapBRightOfA >= -2 && gapBRightOfA <= maxGap {
+                return CGRect(
+                    x: a.maxX - 2,
+                    y: overlapMinY - lateralPad,
+                    width: max(0, gapBRightOfA) + 4,
+                    height: (overlapMaxY - overlapMinY) + lateralPad * 2
+                )
+            }
+            let gapARightOfB = a.minX - b.maxX
+            if gapARightOfB >= -2 && gapARightOfB <= maxGap {
+                return CGRect(
+                    x: b.maxX - 2,
+                    y: overlapMinY - lateralPad,
+                    width: max(0, gapARightOfB) + 4,
+                    height: (overlapMaxY - overlapMinY) + lateralPad * 2
+                )
+            }
+        }
+
+        return nil
+    }
+
+    /// Evaluates whether the pointer trajectory is genuinely aimed toward ANY active or expanding UI region.
+    static func isAimingTowardAnyRegion(
+        pos: CGPoint,
+        velocity: CGVector,
+        speed: CGFloat,
+        regions: [TargetRegion],
+        elapsedOutside: TimeInterval
+    ) -> Bool {
+        guard !regions.isEmpty else { return false }
+
+        // Union bounding envelope of all active/projected UI regions.
+        // Moving *inside* this envelope (e.g. diagonal sweep across the L-gap between
+        // a right-side "/" command and the top-left "提示词" pill) gets longer diagonal transit budget.
+        var unionRect = regions[0].projectedRect
+        if regions.count > 1 {
+            for i in 1..<regions.count {
+                unionRect = unionRect.union(regions[i].projectedRect)
+            }
+        }
+        let insideUnionEnvelope = unionRect.insetBy(dx: -14, dy: -14).contains(pos)
+        let maxElapsed: TimeInterval = insideUnionEnvelope ? 0.34 : 0.22
+        guard elapsedOutside < maxElapsed else { return false }
+
+        for region in regions {
+            if isAimingTowardSingleRegion(
+                pos: pos,
+                velocity: velocity,
+                speed: speed,
+                region: region,
+                insideUnionEnvelope: insideUnionEnvelope,
+                elapsedOutside: elapsedOutside
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isAimingTowardSingleRegion(
+        pos: CGPoint,
+        velocity: CGVector,
+        speed: CGFloat,
+        region: TargetRegion,
+        insideUnionEnvelope: Bool,
+        elapsedOutside: TimeInterval
+    ) -> Bool {
+        let target = region.projectedRect
+
+        // Case A: Cursor is already inside the incoming animation footprint (e.g. spring-expanding capsule)
+        let isGrowing = region.growthDir.dx != 0 || region.growthDir.dy != 0
+        if isGrowing && target.insetBy(dx: -4, dy: -8).contains(pos) {
+            if speed >= 1.0 {
+                let alongGrowth = velocity.dx * region.growthDir.dx + velocity.dy * region.growthDir.dy
+                let perpGrowth = abs(velocity.dx * region.growthDir.dy - velocity.dy * region.growthDir.dx)
+                if alongGrowth > 0.8 && alongGrowth >= perpGrowth * 0.75 {
+                    return true
+                }
+            } else if elapsedOutside < 0.14 && target.contains(pos) {
+                // Allow spring animation 140ms to catch up when cursor stops inside its projected footprint
+                return true
+            }
+        }
+
+        // For all other trajectories, require active cursor movement toward the target region
+        guard speed >= 1.1 else { return false }
+
+        // Closest point on target AABB
+        let nx = min(max(pos.x, target.minX), target.maxX)
+        let ny = min(max(pos.y, target.minY), target.maxY)
+        let ox = pos.x - nx
+        let oy = pos.y - ny
+        let dist = hypot(ox, oy)
+        guard dist > 0.001 else { return false }
+
+        // Reach cap: generous inside the multi-region UI envelope, tight outside it
+        let maxReach: CGFloat = insideUnionEnvelope ? 340 : 54
+        guard dist <= maxReach else { return false }
+
+        // Outward normal velocity (> 0 = distance strictly increasing / moving away; < 0 = approaching)
+        let outwardSpeed = (ox * velocity.dx + oy * velocity.dy) / dist
+
+        // Edge micro-graze tolerance (<= 7pt from target border):
+        // Keep open if moving back inward OR sliding parallel strictly toward the region's interior span
+        if dist <= 7.0 {
+            if outwardSpeed < -0.25 {
+                return true
+            }
+            if outwardSpeed <= 0.35 {
+                let futurePos = CGPoint(x: pos.x + velocity.dx * 2.0, y: pos.y + velocity.dy * 2.0)
+                let futureNx = min(max(futurePos.x, target.minX), target.maxX)
+                let futureNy = min(max(futurePos.y, target.minY), target.maxY)
+                let futureDist = hypot(futurePos.x - futureNx, futurePos.y - futureNy)
+                let staysInSpan = (abs(oy) > abs(ox))
+                    ? (futurePos.x >= target.minX + 4 && futurePos.x <= target.maxX - 4)
+                    : (futurePos.y >= target.minY + 4 && futurePos.y <= target.maxY - 4)
+                if staysInSpan && futureDist <= dist + 1.5 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Strict convex approach gate: reject any outward or near-perpendicular motion immediately
+        guard outwardSpeed < -speed * 0.20 else { return false }
+
+        // Adaptive aim-cone padding: razor-tight up close (6pt), forgiving across long diagonals (up to 18pt)
+        let aimPad = min(18.0, max(6.0, dist * 0.16))
+        let aimBox = target.insetBy(dx: -aimPad, dy: -aimPad)
+
+        if aimBox.contains(pos) {
+            // Within (7pt .. aimPad): require strong direct inward aim so grazing departures still collapse fast
+            return outwardSpeed < -speed * 0.45
+        }
+
+        return rayIntersectsAABB(origin: pos, dir: velocity, box: aimBox)
+    }
+
+    /// Fast zero-allocation 2D slab ray-vs-AABB intersection (`origin + t * dir`, `t >= 0`).
+    @inline(__always)
+    static func rayIntersectsAABB(origin: CGPoint, dir: CGVector, box: CGRect) -> Bool {
+        var tMin: CGFloat = 0
+        var tMax: CGFloat = .greatestFiniteMagnitude
+
+        if abs(dir.dx) < 1e-6 {
+            if origin.x < box.minX || origin.x > box.maxX { return false }
+        } else {
+            let invDx = 1.0 / dir.dx
+            var t1 = (box.minX - origin.x) * invDx
+            var t2 = (box.maxX - origin.x) * invDx
+            if t1 > t2 { swap(&t1, &t2) }
+            tMin = max(tMin, t1)
+            tMax = min(tMax, t2)
+            if tMin > tMax { return false }
+        }
+
+        if abs(dir.dy) < 1e-6 {
+            if origin.y < box.minY || origin.y > box.maxY { return false }
+        } else {
+            let invDy = 1.0 / dir.dy
+            var t1 = (box.minY - origin.y) * invDy
+            var t2 = (box.maxY - origin.y) * invDy
+            if t1 > t2 { swap(&t1, &t2) }
+            tMin = max(tMin, t1)
+            tMax = min(tMax, t2)
+            if tMin > tMax { return false }
+        }
+
+        return tMax >= 0
     }
 }

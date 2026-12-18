@@ -703,7 +703,7 @@ struct FloatingBadgeView: View {
                         }
                     )
                     .onHover { hovering in
-                        if !hovering {
+                        if !hovering && hoveredId != "__promptDrawer" {
                             withAnimation(.easeOut(duration: 0.10)) {
                                 hoverHint = nil
                                 hoveredId = nil

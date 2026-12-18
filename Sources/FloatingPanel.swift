@@ -4,16 +4,16 @@ import SwiftUI
 // MARK: - Click-Through + First-Mouse Hosting View
 
 final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
-    /// Active interactive rect in AppKit bottom-left view coordinates.
-    /// Pixels outside this rect pass straight through to Antigravity underneath.
-    var activeHitRect: CGRect = .zero
+    /// Active interactive rects in AppKit bottom-left view coordinates (capsule + hover-revealed prompt trigger pill).
+    /// Pixels outside these rects pass straight through to the app underneath.
+    var activeHitRects: [CGRect] = []
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard activeHitRect.contains(point) else {
+        guard activeHitRects.contains(where: { $0.contains(point) }) else {
             return nil
         }
         return super.hitTest(point)
@@ -299,6 +299,7 @@ final class BadgeUIState: ObservableObject {
     @Published var isExpanded: Bool = false
     @Published var isLockedOpen: Bool = false
     @Published var isPickerOpen: Bool = false
+    @Published var isPromptDrawerOpen: Bool = false
     @Published var isContextMenuOpen: Bool = false
 
     /// Called by BadgeUIState whenever expansion state changes so AppDelegate can attach/detach
@@ -324,10 +325,8 @@ final class BadgeUIState: ObservableObject {
         scheduledCollapseFireTime = nil
     }
 
-    /// Schedules collapse after `delay`. If a slower collapse is already pending and a faster one is requested
-    /// (e.g. user stopped moving right and moved up/left), the faster delay immediately overrides it.
     func scheduleCollapse(after delay: TimeInterval, allowShorterOverride: Bool = true) {
-        guard isExpanded, !isLockedOpen, !isPickerOpen, !isContextMenuOpen else { return }
+        guard isExpanded, !isLockedOpen, !isPickerOpen, !isPromptDrawerOpen, !isContextMenuOpen else { return }
 
         let targetFireTime = Date().addingTimeInterval(delay)
         if !allowShorterOverride, let existing = scheduledCollapseFireTime, existing <= targetFireTime {
@@ -347,6 +346,7 @@ final class BadgeUIState: ObservableObject {
             guard NSEvent.pressedMouseButtons == 0,
                   !self.isLockedOpen,
                   !self.isPickerOpen,
+                  !self.isPromptDrawerOpen,
                   !self.isContextMenuOpen else { return }
             withAnimation(.spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06)) {
                 self.isExpanded = false
@@ -357,9 +357,8 @@ final class BadgeUIState: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Keeps expanded while user actively slides toward commands, refreshing a short idle fallback.
     func keepAliveForDirectionalIntent(idleFallback: TimeInterval = 0.28) {
-        guard isExpanded, !isLockedOpen, !isPickerOpen, !isContextMenuOpen else { return }
+        guard isExpanded, !isLockedOpen, !isPickerOpen, !isPromptDrawerOpen, !isContextMenuOpen else { return }
         collapseWorkItem?.cancel()
         scheduledCollapseFireTime = Date().addingTimeInterval(idleFallback)
 
@@ -370,6 +369,7 @@ final class BadgeUIState: ObservableObject {
             guard NSEvent.pressedMouseButtons == 0,
                   !self.isLockedOpen,
                   !self.isPickerOpen,
+                  !self.isPromptDrawerOpen,
                   !self.isContextMenuOpen else { return }
             withAnimation(.spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06)) {
                 self.isExpanded = false
@@ -399,7 +399,7 @@ final class BadgeUIState: ObservableObject {
 
     func collapseImmediatelyIfUnlocked() {
         cancelPendingCollapse()
-        guard !isLockedOpen, !isPickerOpen, !isContextMenuOpen else { return }
+        guard !isLockedOpen, !isPickerOpen, !isPromptDrawerOpen, !isContextMenuOpen else { return }
         if isExpanded {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.82, blendDuration: 0.05)) {
                 isExpanded = false
@@ -609,6 +609,13 @@ private struct CapsuleFrameKey: PreferenceKey {
     }
 }
 
+private struct PromptTriggerFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        value = nextValue()
+    }
+}
+
 // MARK: - Apple Flat Minimalist Collapsible Gemini Badge
 
 struct FloatingBadgeView: View {
@@ -616,6 +623,7 @@ struct FloatingBadgeView: View {
     @ObservedObject var uiState: BadgeUIState
     let canvasSize: CGSize
     let onCapsuleFrameChanged: (CGRect) -> Void
+    let onPromptTriggerFrameChanged: (CGRect) -> Void
     let onRunCommand: (CommandItem, Bool?) -> Void
     let onCopyAll: () -> Void
     let onCopySelection: () -> Void
@@ -626,6 +634,7 @@ struct FloatingBadgeView: View {
     let onDoubaoVoiceStart: (Bool) -> Void
     let onDoubaoVoiceFinishAndSend: () -> Void
     let onDoubaoVoiceCancelOnly: () -> Void
+    let onTogglePromptDrawer: () -> Void
     let onTogglePicker: () -> Void
     let onRequestAccessibility: () -> Void
 
@@ -666,11 +675,24 @@ struct FloatingBadgeView: View {
             Color.clear
 
             VStack(alignment: expandsLeft ? .trailing : .leading, spacing: 7) {
-                // Instant Apple Flat Floating Tooltip OR Action Toast (100% click-through)
-                topFloatingPill
-                    .allowsHitTesting(false)
+                // Top row: Hover-revealed "固定提示词" trigger pill (only visible while expanded) + Tooltip/Toast
+                HStack(spacing: 8) {
+                    if expandsLeft {
+                        topFloatingPill
+                            .allowsHitTesting(false)
+                        if uiState.isExpanded || uiState.isPromptDrawerOpen {
+                            promptDrawerTriggerPill
+                        }
+                    } else {
+                        if uiState.isExpanded || uiState.isPromptDrawerOpen {
+                            promptDrawerTriggerPill
+                        }
+                        topFloatingPill
+                            .allowsHitTesting(false)
+                    }
+                }
 
-                // Main Apple Flat Capsule
+                // Main Apple Flat Capsule (pure "/" slash commands)
                 capsuleBody
                     .background(
                         GeometryReader { geo in
@@ -697,9 +719,87 @@ struct FloatingBadgeView: View {
         .onPreferenceChange(CapsuleFrameKey.self) { rect in
             onCapsuleFrameChanged(rect)
         }
+        .onPreferenceChange(PromptTriggerFrameKey.self) { rect in
+            onPromptTriggerFrameChanged(rect)
+        }
+        .onChange(of: uiState.isExpanded) { expanded in
+            if !expanded && !uiState.isPromptDrawerOpen {
+                onPromptTriggerFrameChanged(.zero)
+            }
+        }
         .animation(.spring(response: 0.30, dampingFraction: 0.78), value: store.toastMessage)
         .animation(.spring(response: 0.26, dampingFraction: 0.80), value: hoverHint)
         .animation(.spring(response: 0.38, dampingFraction: 0.72), value: store.restingSlots)
+    }
+
+    // MARK: - Hover-Revealed Dedicated "固定提示词" Trigger Pill (Click to Open Drawer)
+
+    private var promptDrawerTriggerPill: some View {
+        let isHovered = (hoveredId == "__promptDrawer")
+        let active = uiState.isPromptDrawerOpen
+        let totalPrompts = store.fixedPrompts.count
+
+        return Button(action: onTogglePromptDrawer) {
+            HStack(spacing: 4.5) {
+                Image(systemName: "text.quote")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(active ? Color.white : Color.accentColor)
+
+                Text("提示词")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(active ? Color.white : Color.primary.opacity(0.88))
+
+                if totalPrompts > 0 {
+                    Text("\(totalPrompts)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
+                }
+
+                Image(systemName: active ? "chevron.down" : "chevron.up")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary.opacity(0.75))
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(active ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(surfaceColor))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(active ? Color.clear : hairlineBorderColor, lineWidth: 0.65)
+                    )
+                    .shadow(color: shadowColor, radius: 7, x: 0, y: 2)
+            )
+            .scaleEffect(isHovered ? 1.04 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isHovered)
+            .animation(.spring(response: 0.26, dampingFraction: 0.75), value: active)
+        }
+        .buttonStyle(.plain)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: PromptTriggerFrameKey.self,
+                    value: geo.frame(in: .named("panelCanvas"))
+                )
+            }
+        )
+        .onHover { hovering in
+            hoveredId = hovering ? "__promptDrawer" : (hoveredId == "__promptDrawer" ? nil : hoveredId)
+            updateHoverHint(
+                hovering: hovering,
+                key: "__promptDrawer",
+                hint: HoverHint(
+                    badge: "固定提示词",
+                    description: active ? "点击收起固定提示词面板" : "点击展开专属提示词卡片（不占英文 / 指令栏）"
+                )
+            )
+        }
+        .transition(
+            .asymmetric(
+                insertion: .opacity.combined(with: .offset(y: 6)).combined(with: .scale(scale: 0.92)),
+                removal: .opacity.combined(with: .offset(y: 4))
+            )
+        )
     }
 
     // MARK: - Instant Top Tooltip / Toast Pill
@@ -1781,5 +1881,371 @@ private struct FlatPickerRowView: View {
                 .fill(isHovered ? Color.primary.opacity(0.065) : Color.clear)
         )
         .onHover { isHovered = $0 }
+    }
+}
+
+
+// MARK: - Dedicated Floating "固定提示词" Drawer View (Click-to-Expand)
+
+struct PromptDrawerView: View {
+    @ObservedObject var store: CommandStore
+    let onPickPrompt: (CommandItem, Bool) -> Void
+    let onClose: () -> Void
+
+    enum PromptTab: String, CaseIterable, Identifiable {
+        case custom = "我的提示词"
+        case vibe = "Vibe 短语"
+        var id: String { rawValue }
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var clicker = ClickDisambiguator()
+    @State private var activeTab: PromptTab = .custom
+    @State private var hoveredItem: CommandItem? = nil
+    @State private var showEditor: Bool = false
+    @State private var editingId: String? = nil
+    @State private var draftLabel: String = ""
+    @State private var draftText: String = ""
+
+    private var surfaceColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.125, green: 0.125, blue: 0.135).opacity(0.97)
+            : Color(red: 0.992, green: 0.992, blue: 0.996).opacity(0.98)
+    }
+
+    private var subtleFill: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.075 : 0.045)
+    }
+
+    private var hairlineColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+    }
+
+    private var displayedItems: [CommandItem] {
+        switch activeTab {
+        case .custom:
+            return store.fixedPrompts
+        case .vibe:
+            return CommandStore.builtInSnippets
+        }
+    }
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 7),
+        GridItem(.flexible(), spacing: 7)
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Image(systemName: "text.quote")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("固定提示词")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+
+                HStack(spacing: 4) {
+                    tabChip(.custom, count: store.fixedPrompts.count)
+                    tabChip(.vibe, count: CommandStore.builtInSnippets.count)
+                }
+
+                Spacer()
+
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                        if showEditor {
+                            showEditor = false
+                            editingId = nil
+                        } else {
+                            activeTab = .custom
+                            editingId = nil
+                            draftLabel = ""
+                            draftText = ""
+                            showEditor = true
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: showEditor ? "minus" : "plus")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(showEditor ? "收起" : "新增")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.accentColor.opacity(0.11))
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("关闭 (Esc)")
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
+
+            Divider().overlay(hairlineColor)
+
+            // Inline Multi-line Creator / Editor
+            if showEditor {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 6) {
+                        TextField("按钮短名（如：苹果极简、防乱改，可留空自动截取）", text: $draftLabel)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5))
+                        Button("+ {{clipboard}}") {
+                            if draftText.isEmpty {
+                                draftText = "{{clipboard}}"
+                            } else if draftText.hasSuffix("\n") || draftText.hasSuffix(" ") {
+                                draftText += "{{clipboard}}"
+                            } else {
+                                draftText += "\n{{clipboard}}"
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $draftText)
+                            .font(.system(size: 12))
+                            .scrollContentBackground(.hidden)
+                            .padding(6)
+                            .frame(height: 76)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(subtleFill)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(hairlineColor, lineWidth: 0.7)
+                                    )
+                            )
+
+                        if draftText.isEmpty {
+                            Text("粘贴或输入一整段纯文本提示词（支持多行）…")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary.opacity(0.65))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
+                                .allowsHitTesting(false)
+                        }
+                    }
+
+                    HStack {
+                        Text(editingId == nil ? "保存后直接出现在「我的提示词」网格中" : "正在编辑提示词")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("取消") {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                showEditor = false
+                                editingId = nil
+                                draftLabel = ""
+                                draftText = ""
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+
+                        Button(editingId == nil ? "保存" : "保存修改") {
+                            if let id = editingId {
+                                store.updateCustomCommand(id: id, command: draftText, label: draftLabel, summary: "")
+                            } else {
+                                store.addCustomCommand(
+                                    command: draftText,
+                                    label: draftLabel,
+                                    summary: "",
+                                    pinToTray: false,
+                                    pinToResting: false
+                                )
+                            }
+                            draftLabel = ""
+                            draftText = ""
+                            editingId = nil
+                            showEditor = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+
+                Divider().overlay(hairlineColor)
+            }
+
+            // 2-Column Minimalist Prompt Cards Grid
+            if displayedItems.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "text.quote")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.secondary.opacity(0.45))
+                    Text("还没有固定提示词，点右上角「+ 新增」添加一段常用文本")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: columns, spacing: 7) {
+                        ForEach(displayedItems) { item in
+                            PromptCardCell(
+                                item: item,
+                                isHovered: hoveredItem?.id == item.id,
+                                subtleFill: subtleFill,
+                                hairlineColor: hairlineColor,
+                                onTap: {
+                                    clicker.handleClick(
+                                        key: "drawer:\(item.id)",
+                                        onSingle: { onPickPrompt(item, false) },
+                                        onDouble: { onPickPrompt(item, true) }
+                                    )
+                                },
+                                onHoverChanged: { h in
+                                    hoveredItem = h ? item : (hoveredItem?.id == item.id ? nil : hoveredItem)
+                                }
+                            )
+                            .contextMenu {
+                                Button("仅填入输入框") { onPickPrompt(item, false) }
+                                Button("填入并直接发送") { onPickPrompt(item, true) }
+                                Divider()
+                                Button("固定到收起态角标外") {
+                                    store.addRestingSlot(.command(item.id))
+                                }
+                                if item.isCustom {
+                                    Divider()
+                                    Button("编辑此提示词") {
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                            editingId = item.id
+                                            draftLabel = item.label
+                                            draftText = item.command
+                                            showEditor = true
+                                        }
+                                    }
+                                    Button("删除", role: .destructive) {
+                                        store.removeCustomCommand(item)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(11)
+                }
+            }
+
+            Divider().overlay(hairlineColor)
+
+            // Live Full-Text Preview Footer
+            HStack(spacing: 6) {
+                if let hovered = hoveredItem {
+                    Text(hovered.command.replacingOccurrences(of: "\n", with: " "))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary.opacity(0.82))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                } else {
+                    Text("单击填入输入框 · 双击直接发送 · 右键编辑/删除")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .frame(minHeight: 34, alignment: .leading)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(surfaceColor)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(hairlineColor, lineWidth: 0.7)
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .frame(width: 420, height: 370)
+    }
+
+    private func tabChip(_ tab: PromptTab, count: Int) -> some View {
+        let selected = (activeTab == tab)
+        return Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+                activeTab = tab
+            }
+        } label: {
+            Text("\(tab.rawValue) \(count)")
+                .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? Color.white : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(selected ? Color.accentColor : subtleFill)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct PromptCardCell: View {
+    let item: CommandItem
+    let isHovered: Bool
+    let subtleFill: Color
+    let hairlineColor: Color
+    let onTap: () -> Void
+    let onHoverChanged: (Bool) -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(item.label)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isHovered ? Color.accentColor : Color.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if item.command.range(of: "{{clipboard}}", options: .caseInsensitive) != nil {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text(item.summary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isHovered ? Color.accentColor.opacity(0.11) : subtleFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(isHovered ? Color.accentColor.opacity(0.32) : hairlineColor, lineWidth: 0.65)
+                    )
+            )
+            .scaleEffect(isHovered ? 1.015 : 1.0)
+            .animation(.spring(response: 0.20, dampingFraction: 0.74), value: isHovered)
+        }
+        .buttonStyle(.plain)
+        .onHover(perform: onHoverChanged)
     }
 }

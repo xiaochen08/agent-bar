@@ -186,6 +186,7 @@ final class CommandStore: ObservableObject {
     @Published var allCommands: [CommandItem] = []
     @Published private(set) var pinnedCommands: [CommandItem] = []
     @Published private(set) var expandedTrayCommands: [CommandItem] = []
+    @Published private(set) var fixedPrompts: [CommandItem] = []
     @Published private(set) var categoryCounts: [CommandCategory: Int] = [:]
 
     @Published var customPinnedIds: [String]? = nil {
@@ -642,7 +643,7 @@ final class CommandStore: ObservableObject {
         )
         customCommands.append(newItem)
 
-        if pinToTray {
+        if pinToTray && cleanCmd.hasPrefix("/") {
             var list = activePinnedIds
             list.append(newItem.id)
             customPinnedIds = list
@@ -791,7 +792,13 @@ final class CommandStore: ObservableObject {
             if case .command(let id) = slot { return id }
             return nil
         })
-        expandedTrayCommands = pinned.filter { !restingCmdIds.contains($0.id) }
+        // Keep the horizontal expanded bar dedicated strictly to "/" slash commands
+        // so plain-text fixed prompts never crowd out English slash commands.
+        expandedTrayCommands = pinned.filter { item in
+            !restingCmdIds.contains(item.id) && item.command.hasPrefix("/")
+        }
+        // Dedicated list for the "固定提示词" floating drawer (custom text prompts first)
+        fixedPrompts = customCommands.filter { !$0.command.hasPrefix("/") }
     }
 
     // MARK: - Debounced Async Config Persistence (Zero Main-Thread Disk Blocking!)

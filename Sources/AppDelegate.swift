@@ -12,12 +12,14 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var barPanel: NonActivatingPanel!
     private var hostingView: ClickThroughHostingView<FloatingBadgeView>!
     private var pickerPanel: CommandPickerPanel?
+    private var promptDrawerPanel: CommandPickerPanel?
     private var statusItem: NSStatusItem!
 
     private var isProgrammaticMove = false
     private var isUserHidden = false
     private var lastAnchorFrame: CGRect?
     private var latestCapsuleFrameInCanvas: CGRect = .zero
+    private var latestPromptTriggerFrameInCanvas: CGRect = .zero
 
     private var hoverSamplerTimer: Timer?
     // Zero-allocation fixed 4-slot ring buffer for 60Hz hover velocity sampling
@@ -70,7 +72,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             uiState: uiState,
             canvasSize: canvasSize,
             onCapsuleFrameChanged: { [weak self] swiftUIRect in
-                self?.updateHitRect(fromSwiftUIRect: swiftUIRect)
+                self?.updateCapsuleHitRect(fromSwiftUIRect: swiftUIRect)
+            },
+            onPromptTriggerFrameChanged: { [weak self] swiftUIRect in
+                self?.updatePromptTriggerHitRect(fromSwiftUIRect: swiftUIRect)
             },
             onRunCommand: { [weak self] item, overrideAutoSend in
                 self?.runCommand(item, overrideAutoSend: overrideAutoSend)
@@ -102,6 +107,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onDoubaoVoiceCancelOnly: { [weak self] in
                 self?.handleDoubaoVoiceCancelOnly()
             },
+            onTogglePromptDrawer: { [weak self] in
+                self?.togglePromptDrawer()
+            },
             onTogglePicker: { [weak self] in
                 self?.toggleCommandPicker()
             },
@@ -114,9 +122,11 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hostingView = ClickThroughHostingView(rootView: badgeView)
         hostingView.frame = NSRect(origin: .zero, size: canvasSize)
         hostingView.autoresizingMask = [.width, .height]
-        hostingView.activeHitRect = store.expandDirection == .right
-            ? CGRect(x: 4, y: 4, width: 165, height: 52)
-            : CGRect(x: canvasSize.width - 169, y: 4, width: 165, height: 52)
+        hostingView.activeHitRects = [
+            store.expandDirection == .right
+                ? CGRect(x: 4, y: 4, width: 165, height: 52)
+                : CGRect(x: canvasSize.width - 169, y: 4, width: 165, height: 52)
+        ]
         barPanel.contentView = hostingView
 
         NotificationCenter.default.addObserver(
@@ -127,19 +137,48 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
-    private func updateHitRect(fromSwiftUIRect swiftUIRect: CGRect) {
+    private func updateCapsuleHitRect(fromSwiftUIRect swiftUIRect: CGRect) {
         guard swiftUIRect.width > 10, swiftUIRect.height > 10 else { return }
         latestCapsuleFrameInCanvas = swiftUIRect
+        rebuildActiveHitRects()
+    }
 
-        let appKitY = canvasSize.height - swiftUIRect.maxY
+    private func updatePromptTriggerHitRect(fromSwiftUIRect swiftUIRect: CGRect) {
+        latestPromptTriggerFrameInCanvas = swiftUIRect
+        rebuildActiveHitRects()
+    }
+
+    private func rebuildActiveHitRects() {
+        var rects: [CGRect] = []
         let cushion: CGFloat = 1
-        let rect = CGRect(
-            x: max(0, swiftUIRect.minX - cushion),
-            y: max(0, appKitY - cushion),
-            width: min(canvasSize.width, swiftUIRect.width + cushion * 2),
-            height: min(canvasSize.height, swiftUIRect.height + cushion * 2)
-        )
-        hostingView.activeHitRect = rect
+
+        if latestCapsuleFrameInCanvas.width > 10, latestCapsuleFrameInCanvas.height > 10 {
+            let appKitY = canvasSize.height - latestCapsuleFrameInCanvas.maxY
+            rects.append(CGRect(
+                x: max(0, latestCapsuleFrameInCanvas.minX - cushion),
+                y: max(0, appKitY - cushion),
+                width: min(canvasSize.width, latestCapsuleFrameInCanvas.width + cushion * 2),
+                height: min(canvasSize.height, latestCapsuleFrameInCanvas.height + cushion * 2)
+            ))
+        }
+
+        if (uiState.isExpanded || uiState.isPromptDrawerOpen),
+           latestPromptTriggerFrameInCanvas.width > 10,
+           latestPromptTriggerFrameInCanvas.height > 10 {
+            let promptAppKitY = canvasSize.height - latestPromptTriggerFrameInCanvas.maxY
+            // Include the tiny 7pt vertical bridge between capsule top and prompt trigger pill
+            // strictly within the prompt pill's X-span so moving up to click "提示词" feels seamless.
+            let bridgeBottom = max(0, promptAppKitY - 9)
+            let bridgeTop = min(canvasSize.height, promptAppKitY + latestPromptTriggerFrameInCanvas.height + cushion)
+            rects.append(CGRect(
+                x: max(0, latestPromptTriggerFrameInCanvas.minX - 2),
+                y: bridgeBottom,
+                width: min(canvasSize.width, latestPromptTriggerFrameInCanvas.width + 4),
+                height: max(0, bridgeTop - bridgeBottom)
+            ))
+        }
+
+        hostingView.activeHitRects = rects
     }
 
     // MARK: - Precision 60Hz Directional Hover Intent Sampler
@@ -241,6 +280,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard uiState.isExpanded,
               !uiState.isLockedOpen,
               !uiState.isPickerOpen,
+              !uiState.isPromptDrawerOpen,
               !uiState.isContextMenuOpen,
               NSEvent.pressedMouseButtons == 0,
               latestCapsuleFrameInCanvas.width > 10 else {
@@ -285,6 +325,22 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        // Also keep open when cursor moves up into the hover-revealed "固定提示词" trigger pill (plus its 8pt bridge)
+        if latestPromptTriggerFrameInCanvas.width > 10, latestPromptTriggerFrameInCanvas.height > 10 {
+            let promptLocalY = canvasSize.height - latestPromptTriggerFrameInCanvas.maxY
+            let promptBridgeRect = CGRect(
+                x: barPanel.frame.minX + latestPromptTriggerFrameInCanvas.minX - 4,
+                y: barPanel.frame.minY + max(0, promptLocalY - 10),
+                width: latestPromptTriggerFrameInCanvas.width + 8,
+                height: latestPromptTriggerFrameInCanvas.height + 12
+            )
+            if promptBridgeRect.contains(pos) {
+                outsideSinceTime = nil
+                uiState.cancelPendingCollapse()
+                return
+            }
+        }
+
         if outsideSinceTime == nil {
             outsideSinceTime = now
         }
@@ -322,6 +378,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if self.isUserHidden {
                 self.barPanel.orderOut(nil)
                 self.closePicker()
+                self.closePromptDrawer()
                 return
             }
             if shouldShow {
@@ -332,6 +389,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.uiState.collapseImmediatelyIfUnlocked()
                 self.barPanel.orderOut(nil)
                 self.closePicker()
+                self.closePromptDrawer()
             }
         }
 
@@ -447,8 +505,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func runCommand(_ item: CommandItem, overrideAutoSend: Bool?) {
         guard !isWithinPostDragGuard else { return }
         let shouldSend = overrideAutoSend ?? store.autoSend
-        let wasPickerOpen = (pickerPanel?.isVisible == true)
+        let wasPopoverOpen = (pickerPanel?.isVisible == true) || (promptDrawerPanel?.isVisible == true)
         closePicker()
+        closePromptDrawer()
 
         KeyInjector.insertCommand(
             item.command,
@@ -458,7 +517,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             autoFocus: store.autoFocusChatInput,
             ensureTargetAppActive: { [weak self] in
                 guard let self else { return false }
-                return wasPickerOpen ? self.tracker.activateTargetAppIfNeeded() : false
+                return wasPopoverOpen ? self.tracker.activateTargetAppIfNeeded() : false
             },
             completion: { [weak self] ok, msg in
                 self?.store.showToast(msg, isWarning: !ok)
@@ -586,6 +645,78 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.showToast("已退出语音态")
     }
 
+    // MARK: - Dedicated "固定提示词" Floating Drawer (Click-to-Expand)
+
+    private func togglePromptDrawer() {
+        guard !isWithinPostDragGuard else { return }
+        if let drawer = promptDrawerPanel, drawer.isVisible {
+            closePromptDrawer()
+            return
+        }
+        closePicker()
+
+        let drawerWidth: CGFloat = 420
+        let drawerHeight: CGFloat = 370
+        let barFrame = barPanel.frame
+
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(barFrame) })?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let anchorX: CGFloat
+        if latestPromptTriggerFrameInCanvas.width > 10 {
+            anchorX = store.expandDirection == .left
+                ? (barFrame.minX + latestPromptTriggerFrameInCanvas.maxX - drawerWidth)
+                : (barFrame.minX + latestPromptTriggerFrameInCanvas.minX)
+        } else {
+            anchorX = store.expandDirection == .left
+                ? (barFrame.maxX - drawerWidth - 12)
+                : (barFrame.minX + 12)
+        }
+        let x = max(screen.minX + 12, min(anchorX, screen.maxX - drawerWidth - 12))
+
+        // Open neatly right above the "提示词" trigger pill (or below the capsule if near top of screen)
+        var y = barFrame.minY + 90
+        if y + drawerHeight > screen.maxY - 12 {
+            y = max(screen.minY + 12, barFrame.minY - drawerHeight - 6)
+        }
+
+        let rect = CGRect(x: x, y: y, width: drawerWidth, height: drawerHeight)
+        let panel = CommandPickerPanel(contentRect: rect)
+        panel.onDismissRequested = { [weak self] in
+            self?.closePromptDrawer()
+        }
+
+        let drawerView = PromptDrawerView(
+            store: store,
+            onPickPrompt: { [weak self] item, autoSend in
+                self?.runCommand(item, overrideAutoSend: autoSend)
+            },
+            onClose: { [weak self] in
+                self?.closePromptDrawer()
+            }
+        )
+
+        let hosting = NSHostingView(rootView: drawerView)
+        hosting.frame = NSRect(origin: .zero, size: rect.size)
+        hosting.autoresizingMask = [.width, .height]
+        panel.contentView = hosting
+
+        uiState.isPromptDrawerOpen = true
+        promptDrawerPanel = panel
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func closePromptDrawer() {
+        uiState.isPromptDrawerOpen = false
+        if let drawer = promptDrawerPanel {
+            drawer.orderOut(nil)
+            promptDrawerPanel = nil
+        }
+        rebuildActiveHitRects()
+    }
+
     // MARK: - Searchable Command Picker
 
     private func toggleCommandPicker() {
@@ -593,6 +724,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             closePicker()
             return
         }
+        closePromptDrawer()
 
         let pickerWidth: CGFloat = 500
         let pickerHeight: CGFloat = 460

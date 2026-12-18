@@ -859,7 +859,7 @@ enum KeyInjector {
             singleTap()
 
             let deadline = CACurrentMediaTime() + timeout
-            func checkOverlay() {
+            @MainActor func checkOverlay() {
                 guard voiceLaunchGeneration == generation else { return }
                 if isDoubaoVoiceOverlayVisible() {
                     completion(true)

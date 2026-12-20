@@ -913,7 +913,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stopVoiceOverlayStateSync()
             return
         }
-        if KeyInjector.isDoubaoVoiceOverlayVisible() {
+        if KeyInjector.isDoubaoVoiceOverlayVisible()
+            || (voiceOverlaySeenInSession && KeyInjector.hasAnyDoubaoASRWindowCandidate()) {
             voiceOverlaySeenInSession = true
             voiceOverlayMissingStreak = 0
             consecutiveAutoResumeFailures = 0
@@ -924,10 +925,15 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let elapsed = now - voiceSessionActivatedTime
         guard voiceOverlaySeenInSession || elapsed > 1.2 else { return }
 
-        // Continuous Keep-Alive when Anti-Interrupt Lock is enabled (with 3-minute unattended safety cap)
+        voiceOverlayMissingStreak += 1
+
+        // Continuous Keep-Alive when Anti-Interrupt Lock is enabled (with 3-minute unattended safety cap):
+        // Require >=3 consecutive `0-onscreen` checks (~0.66s) so Doubao's `isClosing` animation has fully settled
+        // and we NEVER toggle an active recording off during a frame transition!
         if store.voiceAntiInterruptLock && elapsed < 180.0 {
-            guard !isAutoResumingVoice, (now - lastAutoResumeTime) >= 0.45 else { return }
-            if consecutiveAutoResumeFailures < 2 {
+            guard voiceOverlayMissingStreak >= 3 else { return }
+            guard !isAutoResumingVoice, (now - lastAutoResumeTime) >= 0.85 else { return }
+            if consecutiveAutoResumeFailures < 3 {
                 isAutoResumingVoice = true
                 lastAutoResumeTime = now
                 KeyInjector.quickResumeDoubaoVoice(
@@ -944,7 +950,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.activateAndReFrontVoiceShield()
                     } else {
                         self.consecutiveAutoResumeFailures += 1
-                        if self.consecutiveAutoResumeFailures >= 2 {
+                        if self.consecutiveAutoResumeFailures >= 3 {
                             KeyInjector.deactivateVoiceInputShield()
                             self.stopVoiceOverlayStateSync()
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
@@ -958,8 +964,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        voiceOverlayMissingStreak += 1
-        if voiceOverlayMissingStreak >= 2 {
+        if voiceOverlayMissingStreak >= 3 {
             KeyInjector.deactivateVoiceInputShield()
             stopVoiceOverlayStateSync()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {

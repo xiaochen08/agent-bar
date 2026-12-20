@@ -1126,7 +1126,8 @@ enum KeyInjector {
     ///      unconditionally activates Cocoa `NSTextInputContext` (`IMKServer.activateServer`)!
     ///   3) Dispatches the 4 modifier `flagsChanged` events on a dedicated `.userInteractive` thread (`hidPosterQueue`)
     ///      with `38ms` hold and `148ms` press-to-press — dead center in Doubao's disassembled `(60ms .. 300ms)` window!
-    ///   4) Filters out Doubao's `中/英` `InputMethodSwitchToast` (`~60x34pt`) by requiring `width >= 130 && height >= 26`.
+    ///   4) Filters out Doubao's `中/英` `InputMethodSwitchToast` (`~40..64x32pt`) while recognizing BOTH
+    ///      Doubao's initial `183x32` ASR bar and its `5.15s` compact active-recording `124x32` bar (`width >= 92 && height >= 24`).
     static func triggerDoubaoVoice(
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
@@ -1379,10 +1380,9 @@ enum KeyInjector {
         }
     }
 
-    /// Ultra-fast, zero-click keep-alive re-summon when Doubao's built-in ~4.5s VAD silence timer
-    /// (`waiting_full_vad_close` / `getResultTimeoutMonitor`) auto-closes the 183x32 voice bar while
-    /// AgentBar's `voiceAntiInterruptLock` is active and the user has NOT clicked Send or Cancel yet.
-    /// Does NOT perform a synthetic click if the chat input is already focused, so caret & existing text stay untouched!
+    /// Ultra-fast, zero-click keep-alive re-summon ONLY when Doubao's ASR panel has truly closed (`0-onscreen`
+    /// for >=0.66s due to long silence timeout) while `voiceAntiInterruptLock` is active.
+    /// Strictly aborts if ANY `124x32` / `183x32` ASR window candidate is still on screen so toggle hotkeys can NEVER cut off speech!
     static func quickResumeDoubaoVoice(
         targetApp: NSRunningApplication?,
         autoFocus: Bool,
@@ -1392,7 +1392,7 @@ enum KeyInjector {
             completion(false)
             return
         }
-        if isDoubaoVoiceOverlayVisible() {
+        if isDoubaoVoiceOverlayVisible() || hasAnyDoubaoASRWindowCandidate() {
             completion(true)
             return
         }
@@ -1421,7 +1421,7 @@ enum KeyInjector {
                 completion(false)
                 return
             }
-            if isDoubaoVoiceOverlayVisible() {
+            if isDoubaoVoiceOverlayVisible() || hasAnyDoubaoASRWindowCandidate() {
                 completion(true)
                 return
             }
@@ -1431,7 +1431,7 @@ enum KeyInjector {
                 generation: gen,
                 tapHold: 0.038,
                 pressInterval: 0.148,
-                timeout: 0.75
+                timeout: 0.85
             ) { appeared in
                 logVoice("quickResumeDoubaoVoice appeared=\(appeared) (winSummary=\(doubaoWindowsDebugSummary()))")
                 completion(appeared)
@@ -1658,7 +1658,11 @@ enum KeyInjector {
     }
 
     /// Detects whether DoubaoIme currently has its actual ASR voice dictation floating panel on screen.
-    /// Excludes Doubao's compact `中/英` `InputMethodSwitchToast` (~60x34pt) by requiring `width >= 130 && height >= 26`.
+    /// Verified from `DoubaoIme` `__const` (`0x333a50`):
+    ///   - Initial expanded `ASRPanel` (with shortcut tip): `173x32` / `183x32`
+    ///   - Active compact `ASRPanel` (after `5.15s` tip collapse, or direct compact open): `124x32`
+    ///   - `InputMethodSwitchToast` (`中/英` single-char pill): `~40..64x32`
+    /// Requiring `width >= 92 && height >= 24` matches ALL `ASRPanel` states while excluding `中/英` toast!
     static func isDoubaoVoiceOverlayVisible() -> Bool {
         let pids = Set(
             NSRunningApplication.runningApplications(withBundleIdentifier: doubaoImeBundleId)
@@ -1672,10 +1676,35 @@ enum KeyInjector {
         for w in list {
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { continue }
             let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
-            guard alpha > 0.05 else { continue }
+            guard alpha > 0.03 else { continue }
             if let bounds = w[kCGWindowBounds as String] as? [String: CGFloat],
                let width = bounds["Width"], let height = bounds["Height"],
-               width >= 130, height >= 26 {
+               width >= 92, height >= 24 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Secondary safety check before posting any auto-resume toggle hotkey: returns `true` if `DoubaoIme`
+    /// has ANY onscreen window >= `80x22` (even mid-transition / low alpha) so we NEVER toggle an active recording OFF.
+    static func hasAnyDoubaoASRWindowCandidate() -> Bool {
+        let pids = Set(
+            NSRunningApplication.runningApplications(withBundleIdentifier: doubaoImeBundleId)
+                .filter { !$0.isTerminated }
+                .map { $0.processIdentifier }
+        )
+        guard !pids.isEmpty else { return false }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for w in list {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+            guard alpha > 0.005 else { continue }
+            if let bounds = w[kCGWindowBounds as String] as? [String: CGFloat],
+               let width = bounds["Width"], let height = bounds["Height"],
+               width >= 80, height >= 22 {
                 return true
             }
         }

@@ -38,6 +38,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var voiceOverlaySeenInSession: Bool = false
     private var voiceOverlayMissingStreak: Int = 0
     private var voiceSessionActivatedTime: TimeInterval = 0
+    private var isAutoResumingVoice: Bool = false
+    private var consecutiveAutoResumeFailures: Int = 0
+    private var lastAutoResumeTime: TimeInterval = 0
+    private var shieldReFrontWorkItem: DispatchWorkItem?
 
     /// Transparent canvas wide enough to smoothly spring-expand without window-resizing jank.
     /// Pixels outside the rendered capsule are 100% click-through via ClickThroughHostingView.
@@ -767,6 +771,27 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Recreates AgentBar's dual-layer `.headInsertEventTap` AFTER Doubao's voice panel opens (plus a +0.22s
+    /// follow-up re-front) so AgentBar always sits at #1 LIFO head ahead of Doubao's `0x1001ca4c8` & `0x1001ca900` taps!
+    private func activateAndReFrontVoiceShield() {
+        shieldReFrontWorkItem?.cancel()
+        shieldReFrontWorkItem = nil
+        syncVoiceShieldGeometry()
+        guard store.voiceAntiInterruptLock, store.isVoiceRecording, !store.isVoiceFinalizing else { return }
+        KeyInjector.activateVoiceInputShield(recreateAtHead: true)
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.store.voiceAntiInterruptLock,
+                  self.store.isVoiceRecording,
+                  !self.store.isVoiceFinalizing else { return }
+            self.syncVoiceShieldGeometry()
+            KeyInjector.activateVoiceInputShield(recreateAtHead: true)
+        }
+        shieldReFrontWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+    }
+
     private func handleDoubaoVoiceStart(forceRestart: Bool = false) {
         guard !isWithinPostDragGuard else { return }
         closePicker()
@@ -774,12 +799,15 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             store.showToast("未获得辅助功能权限，请点左侧橙色 ! 授权", isWarning: true)
             return
         }
+        isAutoResumingVoice = false
+        consecutiveAutoResumeFailures = 0
+        lastAutoResumeTime = 0
         withAnimation(.spring(response: 0.30, dampingFraction: 0.72)) {
             store.isVoiceRecording = true
         }
         syncVoiceShieldGeometry()
         if store.voiceAntiInterruptLock {
-            KeyInjector.activateVoiceInputShield()
+            KeyInjector.activateVoiceInputShield(recreateAtHead: false)
         }
         KeyInjector.triggerDoubaoVoice(
             targetApp: tracker.lastExternalApp,
@@ -790,13 +818,13 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         ) { [weak self] ok, msg in
             guard let self else { return }
+            guard self.store.isVoiceRecording, !self.store.isVoiceFinalizing else { return }
             if ok {
-                self.syncVoiceShieldGeometry()
-                if self.store.voiceAntiInterruptLock {
-                    KeyInjector.activateVoiceInputShield()
-                }
+                self.activateAndReFrontVoiceShield()
                 self.startVoiceOverlayStateSync()
             } else {
+                self.shieldReFrontWorkItem?.cancel()
+                self.shieldReFrontWorkItem = nil
                 KeyInjector.deactivateVoiceInputShield()
                 self.stopVoiceOverlayStateSync()
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
@@ -809,6 +837,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleDoubaoVoiceFinishAndSend() {
         guard !store.isVoiceFinalizing else { return }
+        shieldReFrontWorkItem?.cancel()
+        shieldReFrontWorkItem = nil
         KeyInjector.deactivateVoiceInputShield()
         KeyInjector.cancelPendingVoiceLaunch()
         stopVoiceOverlayStateSync()
@@ -833,6 +863,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleDoubaoVoiceCancelOnly() {
+        shieldReFrontWorkItem?.cancel()
+        shieldReFrontWorkItem = nil
         KeyInjector.deactivateVoiceInputShield()
         KeyInjector.cancelPendingVoiceLaunch()
         stopVoiceOverlayStateSync()
@@ -846,28 +878,34 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Watches Doubao's actual floating dictation window ONLY while `store.isVoiceRecording == true`.
-    /// If the user exits Doubao externally (Esc / Right Option x2 / close button / VAD silence auto-close),
-    /// automatically resets `store.isVoiceRecording = false` so the button never gets stuck in Send mode!
+    /// - When `store.voiceAntiInterruptLock == true`: seamlessly re-summons Doubao Voice within ~180ms whenever
+    ///   Doubao's internal ~4.5s VAD silence timer (`waiting_full_vad_close`) auto-closes the bar, so voice input
+    ///   stays continuously alive until the user explicitly clicks AgentBar's Send or `×` button!
+    /// - When `store.voiceAntiInterruptLock == false`: resets `store.isVoiceRecording = false` on external close.
     private func startVoiceOverlayStateSync() {
         stopVoiceOverlayStateSync()
         voiceOverlaySeenInSession = KeyInjector.isDoubaoVoiceOverlayVisible()
         voiceOverlayMissingStreak = 0
         voiceSessionActivatedTime = CACurrentMediaTime()
 
-        let timer = Timer(timeInterval: 0.40, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.22, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.pollVoiceOverlayLiveness()
             }
         }
-        timer.tolerance = 0.12
+        timer.tolerance = 0.06
         RunLoop.main.add(timer, forMode: .common)
         voiceStateSyncTimer = timer
     }
 
     private func stopVoiceOverlayStateSync() {
+        shieldReFrontWorkItem?.cancel()
+        shieldReFrontWorkItem = nil
         voiceStateSyncTimer?.invalidate()
         voiceStateSyncTimer = nil
         voiceOverlayMissingStreak = 0
+        isAutoResumingVoice = false
+        consecutiveAutoResumeFailures = 0
     }
 
     private func pollVoiceOverlayLiveness() {
@@ -878,11 +916,47 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if KeyInjector.isDoubaoVoiceOverlayVisible() {
             voiceOverlaySeenInSession = true
             voiceOverlayMissingStreak = 0
+            consecutiveAutoResumeFailures = 0
             return
         }
-        // Grace period right after launch before treating missing overlay as closed
-        let elapsed = CACurrentMediaTime() - voiceSessionActivatedTime
-        guard voiceOverlaySeenInSession || elapsed > 1.6 else { return }
+        let now = CACurrentMediaTime()
+        // Grace period right after initial launch before treating missing overlay as closed
+        let elapsed = now - voiceSessionActivatedTime
+        guard voiceOverlaySeenInSession || elapsed > 1.2 else { return }
+
+        // Continuous Keep-Alive when Anti-Interrupt Lock is enabled (with 3-minute unattended safety cap)
+        if store.voiceAntiInterruptLock && elapsed < 180.0 {
+            guard !isAutoResumingVoice, (now - lastAutoResumeTime) >= 0.45 else { return }
+            if consecutiveAutoResumeFailures < 2 {
+                isAutoResumingVoice = true
+                lastAutoResumeTime = now
+                KeyInjector.quickResumeDoubaoVoice(
+                    targetApp: tracker.lastExternalApp,
+                    autoFocus: store.autoFocusChatInput
+                ) { [weak self] appeared in
+                    guard let self else { return }
+                    self.isAutoResumingVoice = false
+                    guard self.store.isVoiceRecording, !self.store.isVoiceFinalizing else { return }
+                    if appeared {
+                        self.consecutiveAutoResumeFailures = 0
+                        self.voiceOverlaySeenInSession = true
+                        self.voiceOverlayMissingStreak = 0
+                        self.activateAndReFrontVoiceShield()
+                    } else {
+                        self.consecutiveAutoResumeFailures += 1
+                        if self.consecutiveAutoResumeFailures >= 2 {
+                            KeyInjector.deactivateVoiceInputShield()
+                            self.stopVoiceOverlayStateSync()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                                self.store.isVoiceRecording = false
+                            }
+                            self.store.showToast("豆包语音已断开，请检查网络或麦克风", isWarning: true)
+                        }
+                    }
+                }
+                return
+            }
+        }
 
         voiceOverlayMissingStreak += 1
         if voiceOverlayMissingStreak >= 2 {

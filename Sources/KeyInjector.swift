@@ -22,6 +22,8 @@ enum KeyInjector {
     private static var lastHealthyDoubaoTime: TimeInterval = 0
     private static var voiceLaunchGeneration: Int = 0
     private static var didAttemptPostGrantRelaunch: Bool = false
+    private static let launchedWithAccessibility: Bool = AXIsProcessTrusted()
+    private static var lastQuickResumeTapTime: TimeInterval = 0
 
     // DoubaoGuardian runtime state (zero-polling, event-driven)
     private static var isDoubaoGuardianActive: Bool = false
@@ -49,28 +51,40 @@ enum KeyInjector {
     }
 
     /// Called by WindowTracker right when `AXIsProcessTrusted()` transitions from `false -> true`.
-    /// On macOS 15/26, a process launched *before* Accessibility was granted can still have `PostEvent`
-    /// cached as denied by WindowServer until it reconnects via relaunch.
+    /// On macOS 15/26, a process launched *before* Accessibility was granted has its pre-grant WindowServer
+    /// Mach connection deprived of active `CGEventTap(.defaultTap)` event-swallowing privileges (even when
+    /// `CGPreflightPostEventAccess()` already returns `true`!), until it reconnects via a clean relaunch.
     static func handleAccessibilityJustGranted() {
-        if CGPreflightPostEventAccess() {
+        if launchedWithAccessibility && CGPreflightPostEventAccess() {
             return
         }
-        _ = CGRequestPostEventAccess()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            guard AXIsProcessTrusted(), !CGPreflightPostEventAccess(), !didAttemptPostGrantRelaunch else { return }
-            didAttemptPostGrantRelaunch = true
-            logVoice("Accessibility granted but CGPreflightPostEventAccess==false -> seamless self-relaunch to bind HID PostEvent")
-            let appPath = Bundle.main.bundlePath
-            let pid = ProcessInfo.processInfo.processIdentifier
-            let relaunch = Process()
-            relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-            relaunch.arguments = [
-                "-c",
-                "while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done; /usr/bin/open -n \"\(appPath)\""
-            ]
-            try? relaunch.run()
-            NSApp.terminate(nil)
+        if !CGPreflightPostEventAccess() {
+            _ = CGRequestPostEventAccess()
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            guard AXIsProcessTrusted() else { return }
+            if !launchedWithAccessibility || !CGPreflightPostEventAccess() {
+                performSeamlessPostGrantRelaunch(
+                    reason: "AX false->true transition (launchedWithAX=\(launchedWithAccessibility), postEvent=\(CGPreflightPostEventAccess()))"
+                )
+            }
+        }
+    }
+
+    private static func performSeamlessPostGrantRelaunch(reason: String) {
+        guard !didAttemptPostGrantRelaunch else { return }
+        didAttemptPostGrantRelaunch = true
+        logVoice("Seamless post-grant self-relaunch to bind WindowServer CGEventTap + HID rights (\(reason))")
+        let appPath = Bundle.main.bundlePath
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let relaunch = Process()
+        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        relaunch.arguments = [
+            "-c",
+            "while kill -0 \(pid) 2>/dev/null; do sleep 0.08; done; /usr/bin/open -n \"\(appPath)\""
+        ]
+        try? relaunch.run()
+        NSApp.terminate(nil)
     }
 
     static func invalidateCache(forPid pid: pid_t) {
@@ -1365,9 +1379,70 @@ enum KeyInjector {
         }
     }
 
+    /// Ultra-fast, zero-click keep-alive re-summon when Doubao's built-in ~4.5s VAD silence timer
+    /// (`waiting_full_vad_close` / `getResultTimeoutMonitor`) auto-closes the 183x32 voice bar while
+    /// AgentBar's `voiceAntiInterruptLock` is active and the user has NOT clicked Send or Cancel yet.
+    /// Does NOT perform a synthetic click if the chat input is already focused, so caret & existing text stay untouched!
+    static func quickResumeDoubaoVoice(
+        targetApp: NSRunningApplication?,
+        autoFocus: Bool,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard isAccessibilityTrusted() else {
+            completion(false)
+            return
+        }
+        if isDoubaoVoiceOverlayVisible() {
+            completion(true)
+            return
+        }
+        guard runningDoubaoImeApp() != nil else {
+            triggerDoubaoVoice(targetApp: targetApp, autoFocus: autoFocus) { ok, _ in
+                completion(ok)
+            }
+            return
+        }
+
+        let doubaoCfg = readDoubaoUserConfig()
+        let globalIPCActive = isDoubaoGuardianActive ? activateDoubaoHiddenGlobalMonitor(force: false) : false
+        _ = selectDoubaoInputSourceIfNeeded()
+
+        voiceLaunchGeneration &+= 1
+        let gen = voiceLaunchGeneration
+        let triggerKey = doubaoCfg.shortcutKeyCode
+        let needForceClick = (!doubaoCfg.isGlobalShortcutEnabled && !globalIPCActive)
+
+        ensureChatInputFocused(
+            targetApp: targetApp,
+            enabled: autoFocus,
+            forceClickForIMK: needForceClick
+        ) { _ in
+            guard voiceLaunchGeneration == gen else {
+                completion(false)
+                return
+            }
+            if isDoubaoVoiceOverlayVisible() {
+                completion(true)
+                return
+            }
+            lastQuickResumeTapTime = CACurrentMediaTime()
+            sendModifierDoubleTapAndVerify(
+                keyCode: triggerKey,
+                generation: gen,
+                tapHold: 0.038,
+                pressInterval: 0.148,
+                timeout: 0.75
+            ) { appeared in
+                logVoice("quickResumeDoubaoVoice appeared=\(appeared) (winSummary=\(doubaoWindowsDebugSummary()))")
+                completion(appeared)
+            }
+        }
+    }
+
     /// Smart voice-finish & send pipeline that prevents dropping the final 1–2 ASR characters:
-    /// 1) If Doubao's overlay is still visible: wait a 120ms tail buffer so the final syllable isn't clipped,
-    ///    then send stop hotkey and wait until Doubao's overlay actually closes.
+    /// 1) If Doubao's overlay is still visible (or an auto-resume double-tap was just dispatched <0.65s ago):
+    ///    wait a 120ms tail buffer so the final syllable isn't clipped, then send stop hotkey and wait until
+    ///    Doubao's overlay actually closes.
     /// 2) Watch the focused chat input box's live text snapshot (AXNumberOfCharacters + AXValue hash)
     ///    until Doubao finishes committing its final characters and the text stays stable for ~320ms
     ///    (with a safe 420–550ms fallback if the app doesn't expose AXValue).
@@ -1383,7 +1458,6 @@ enum KeyInjector {
             return
         }
 
-        let overlayActive = isDoubaoVoiceOverlayVisible()
         onProgress?("等待豆包尾字落框后自动发送…")
 
         let beginSettleAndSend = { (overlayWasClosedByUs: Bool) in
@@ -1401,7 +1475,7 @@ enum KeyInjector {
             }
         }
 
-        if overlayActive {
+        let stopOverlayAndSend = {
             let stopKey = readDoubaoUserConfig().shortcutKeyCode
             // Brief 120ms tail buffer so clicking Send right at the end of a sentence doesn't clip the last word
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -1412,8 +1486,35 @@ enum KeyInjector {
                     }
                 }
             }
+        }
+
+        if isDoubaoVoiceOverlayVisible() {
+            stopOverlayAndSend()
+        } else if (CACurrentMediaTime() - lastQuickResumeTapTime) < 0.65 {
+            // An auto-resume double-tap was just dispatched; wait briefly in case the overlay pops open in-flight
+            waitForEmergingDoubaoOverlay(deadline: CACurrentMediaTime() + 0.35) { emerged in
+                if emerged {
+                    stopOverlayAndSend()
+                } else {
+                    beginSettleAndSend(false)
+                }
+            }
         } else {
             beginSettleAndSend(false)
+        }
+    }
+
+    private static func waitForEmergingDoubaoOverlay(deadline: TimeInterval, completion: @escaping (Bool) -> Void) {
+        if isDoubaoVoiceOverlayVisible() {
+            completion(true)
+            return
+        }
+        if CACurrentMediaTime() >= deadline {
+            completion(false)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+            waitForEmergingDoubaoOverlay(deadline: deadline, completion: completion)
         }
     }
 
@@ -1543,9 +1644,17 @@ enum KeyInjector {
 
     /// Cancels active Doubao voice recording without sending the message.
     static func cancelDoubaoVoiceOnly() {
-        guard isAccessibilityTrusted(), isDoubaoVoiceOverlayVisible() else { return }
+        guard isAccessibilityTrusted() else { return }
         let stopKey = readDoubaoUserConfig().shortcutKeyCode
-        postModifierDoubleTap(keyCode: stopKey, tapHold: 0.038, pressInterval: 0.148)
+        if isDoubaoVoiceOverlayVisible() {
+            postModifierDoubleTap(keyCode: stopKey, tapHold: 0.038, pressInterval: 0.148)
+        } else if (CACurrentMediaTime() - lastQuickResumeTapTime) < 0.65 {
+            waitForEmergingDoubaoOverlay(deadline: CACurrentMediaTime() + 0.35) { emerged in
+                if emerged {
+                    postModifierDoubleTap(keyCode: stopKey, tapHold: 0.038, pressInterval: 0.148)
+                }
+            }
+        }
     }
 
     /// Detects whether DoubaoIme currently has its actual ASR voice dictation floating panel on screen.
@@ -1959,8 +2068,10 @@ enum KeyInjector {
         case outsideBlocked
     }
 
-    private nonisolated(unsafe) static var shieldEventTap: CFMachPort? = nil
-    private nonisolated(unsafe) static var shieldRunLoopSource: CFRunLoopSource? = nil
+    private nonisolated(unsafe) static var shieldHidEventTap: CFMachPort? = nil
+    private nonisolated(unsafe) static var shieldHidRunLoopSource: CFRunLoopSource? = nil
+    private nonisolated(unsafe) static var shieldSessionEventTap: CFMachPort? = nil
+    private nonisolated(unsafe) static var shieldSessionRunLoopSource: CFRunLoopSource? = nil
     private nonisolated(unsafe) static var shieldActive: Bool = false
     private nonisolated(unsafe) static var shieldPrimaryScreenHeight: CGFloat = 900
     private nonisolated(unsafe) static var shieldCapsuleAppKitRect: CGRect = .zero
@@ -1970,6 +2081,8 @@ enum KeyInjector {
     private nonisolated(unsafe) static var shieldEscStreak: Int = 0
     private nonisolated(unsafe) static var shieldLastEscTime: TimeInterval = 0
     private nonisolated(unsafe) static var shieldLastHintTime: TimeInterval = 0
+    private nonisolated(unsafe) static var shieldLastHandledEventTimestamp: CGEventTimestamp = 0
+    private nonisolated(unsafe) static var shieldLoggedFirstBlockInSession: Bool = false
 
     private nonisolated(unsafe) static var shieldOnFinishAndSend: (@MainActor () -> Void)? = nil
     private nonisolated(unsafe) static var shieldOnCancelOnly: (@MainActor () -> Void)? = nil
@@ -2003,16 +2116,64 @@ enum KeyInjector {
         shieldVoiceCancelAppKitRect = voiceCancelAppKitRect
     }
 
-    /// Enables the `.headInsertEventTap` HID shield so NO physical key press (`keyDown`/`Shift`/`Space`/etc.)
-    /// and NO mouse click (`0x0200000A` watched by Doubao's `startMouseMonitor()`) can interrupt voice dictation.
-    /// `mouseMoved` and `scrollWheel` are excluded from the tap mask so cursor movement & code scrolling stay 100% native!
-    static func activateVoiceInputShield() {
-        guard isAccessibilityTrusted() else { return }
-        shieldMouseState = .none
-        shieldEscStreak = 0
-        shieldLastEscTime = 0
+    private static func destroyVoiceInputShieldTaps() {
+        if let tap = shieldHidEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let src = shieldHidRunLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+            }
+            CFMachPortInvalidate(tap)
+        }
+        shieldHidEventTap = nil
+        shieldHidRunLoopSource = nil
 
-        if shieldEventTap == nil {
+        if let tap = shieldSessionEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            if let src = shieldSessionRunLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+            }
+            CFMachPortInvalidate(tap)
+        }
+        shieldSessionEventTap = nil
+        shieldSessionRunLoopSource = nil
+    }
+
+    private nonisolated static func disableShieldTapsFast() {
+        shieldActive = false
+        if let tap = shieldHidEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let tap = shieldSessionEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+    }
+
+    /// Enables dual-layer `.headInsertEventTap` shields at BOTH `.cghidEventTap` (outranking Doubao's `0x1001ca4c8`
+    /// keyboard tap) AND `.cgSessionEventTap` (outranking Doubao's `0x1001ca900` `startMouseMonitor()` tap and target IMK).
+    /// - Parameter recreateAtHead: MUST be `true` right after Doubao's 183x32 voice bar opens, because WindowServer's
+    ///   `.headInsertEventTap` list is LIFO (whoever creates a tap LAST runs FIRST!).
+    static func activateVoiceInputShield(recreateAtHead: Bool = false) {
+        guard isAccessibilityTrusted() else { return }
+        if !launchedWithAccessibility {
+            performSeamlessPostGrantRelaunch(reason: "activateVoiceInputShield on pre-grant PID")
+            return
+        }
+
+        let wasActive = shieldActive
+        if !wasActive {
+            shieldMouseState = .none
+            shieldEscStreak = 0
+            shieldLastEscTime = 0
+            shieldLoggedFirstBlockInSession = false
+        } else if case .none = shieldMouseState {
+            shieldEscStreak = 0
+        }
+
+        if recreateAtHead {
+            destroyVoiceInputShieldTaps()
+        }
+
+        if shieldHidEventTap == nil && shieldSessionEventTap == nil {
             let maskTypes: [CGEventType] = [
                 .keyDown, .keyUp, .flagsChanged,
                 .leftMouseDown, .leftMouseUp, .leftMouseDragged,
@@ -2024,50 +2185,79 @@ enum KeyInjector {
                 mask |= (1 << t.rawValue)
             }
 
-            let callback: CGEventTapCallBack = { _, type, event, _ in
-                KeyInjector.handleVoiceShieldEvent(type: type, event: event)
+            let hidCallback: CGEventTapCallBack = { _, type, event, _ in
+                KeyInjector.handleVoiceShieldEvent(type: type, event: event, isSessionLayer: false)
+            }
+            let sessionCallback: CGEventTapCallBack = { _, type, event, _ in
+                KeyInjector.handleVoiceShieldEvent(type: type, event: event, isSessionLayer: true)
             }
 
-            if let tap = CGEvent.tapCreate(
+            if let hidTap = CGEvent.tapCreate(
                 tap: .cghidEventTap,
                 place: .headInsertEventTap,
                 options: .defaultTap,
                 eventsOfInterest: mask,
-                callback: callback,
+                callback: hidCallback,
                 userInfo: nil
             ) {
-                let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+                let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, hidTap, 0)
                 CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
-                shieldEventTap = tap
-                shieldRunLoopSource = src
-            } else {
-                logVoice("VoiceInputShield: CGEvent.tapCreate returned nil")
+                shieldHidEventTap = hidTap
+                shieldHidRunLoopSource = src
+            }
+
+            if let sesTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: sessionCallback,
+                userInfo: nil
+            ) {
+                let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, sesTap, 0)
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+                shieldSessionEventTap = sesTap
+                shieldSessionRunLoopSource = src
+            }
+
+            if shieldHidEventTap == nil && shieldSessionEventTap == nil {
+                logVoice("VoiceInputShield: FAILED to create both HID & Session taps (listenPreflight=\(CGPreflightListenEventAccess()))")
                 return
+            }
+
+            if !wasActive || shieldHidEventTap == nil || shieldSessionEventTap == nil {
+                logVoice("VoiceInputShield: armed at LIFO head (recreate=\(recreateAtHead), hid=\(shieldHidEventTap != nil), session=\(shieldSessionEventTap != nil))")
             }
         }
 
         shieldActive = true
-        if let tap = shieldEventTap {
+        if let tap = shieldHidEventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        if let tap = shieldSessionEventTap {
             CGEvent.tapEnable(tap: tap, enable: true)
         }
     }
 
     static func deactivateVoiceInputShield() {
-        shieldActive = false
+        disableShieldTapsFast()
         shieldMouseState = .none
         shieldEscStreak = 0
-        if let tap = shieldEventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
+        destroyVoiceInputShieldTaps()
     }
 
     private nonisolated static func handleVoiceShieldEvent(
         type: CGEventType,
-        event: CGEvent
+        event: CGEvent,
+        isSessionLayer: Bool
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if shieldActive, let tap = shieldEventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
+            if shieldActive {
+                if !isSessionLayer, let tap = shieldHidEventTap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                } else if isSessionLayer, let tap = shieldSessionEventTap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -2079,6 +2269,22 @@ enum KeyInjector {
         // Always pass AgentBar's own synthetic focus clicks & modifier double-taps straight through!
         if event.getIntegerValueField(.eventSourceUserData) == agentBarSyntheticEventMagic {
             return Unmanaged.passUnretained(event)
+        }
+
+        // Deduplicate across dual-layer taps: if `.cghidEventTap` already ran the state machine for this exact
+        // event timestamp and it somehow reached `.cgSessionEventTap`, swallow it here without double-running actions!
+        let evTs = event.timestamp
+        if isSessionLayer && evTs != 0 && evTs == shieldLastHandledEventTimestamp {
+            return nil
+        }
+        shieldLastHandledEventTimestamp = evTs
+
+        if !shieldLoggedFirstBlockInSession && (type == .keyDown || type == .leftMouseDown || type == .rightMouseDown) {
+            shieldLoggedFirstBlockInSession = true
+            let layerName = isSessionLayer ? "session" : "hid"
+            DispatchQueue.main.async {
+                logVoice("VoiceInputShield: intercepted & swallowed physical input (type=\(type.rawValue), layer=\(layerName))")
+            }
         }
 
         let now = CACurrentMediaTime()
@@ -2097,10 +2303,7 @@ enum KeyInjector {
                     }
                     shieldLastEscTime = now
                     if shieldEscStreak >= 3 {
-                        shieldActive = false
-                        if let tap = shieldEventTap {
-                            CGEvent.tapEnable(tap: tap, enable: false)
-                        }
+                        disableShieldTapsFast()
                         DispatchQueue.main.async {
                             shieldOnCancelOnly?()
                         }
@@ -2179,20 +2382,14 @@ enum KeyInjector {
             switch state {
             case .pressingSend(let downCG):
                 if hypot(cgPt.x - downCG.x, cgPt.y - downCG.y) <= 10 {
-                    shieldActive = false
-                    if let tap = shieldEventTap {
-                        CGEvent.tapEnable(tap: tap, enable: false)
-                    }
+                    disableShieldTapsFast()
                     DispatchQueue.main.async {
                         shieldOnFinishAndSend?()
                     }
                 }
             case .pressingCancel(let downCG):
                 if hypot(cgPt.x - downCG.x, cgPt.y - downCG.y) <= 10 {
-                    shieldActive = false
-                    if let tap = shieldEventTap {
-                        CGEvent.tapEnable(tap: tap, enable: false)
-                    }
+                    disableShieldTapsFast()
                     DispatchQueue.main.async {
                         shieldOnCancelOnly?()
                     }
@@ -2221,10 +2418,7 @@ enum KeyInjector {
             let inVoiceControls = (shieldVoiceSendAppKitRect.width > 4 && shieldVoiceSendAppKitRect.insetBy(dx: -4, dy: -5).contains(appKitPt))
                 || (shieldVoiceCancelAppKitRect.width > 4 && shieldVoiceCancelAppKitRect.insetBy(dx: -4, dy: -5).contains(appKitPt))
             if inVoiceControls {
-                shieldActive = false
-                if let tap = shieldEventTap {
-                    CGEvent.tapEnable(tap: tap, enable: false)
-                }
+                disableShieldTapsFast()
                 DispatchQueue.main.async {
                     shieldOnCancelOnly?()
                 }

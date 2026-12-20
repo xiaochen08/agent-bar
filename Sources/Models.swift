@@ -171,6 +171,7 @@ struct PersistedConfig: Codable {
     var visibilityMode: VisibilityMode?
     var followActiveWindow: Bool?
     var autoFocusChatInput: Bool?
+    var doubaoGuardianEnabled: Bool?
     var expandDirection: ExpandDirection?
     var preferredProfile: AgentProfile?
     var whitelistedBundleIds: [String]?
@@ -217,6 +218,9 @@ final class CommandStore: ObservableObject {
         didSet { scheduleSaveConfig() }
     }
     @Published var autoFocusChatInput: Bool = true {
+        didSet { scheduleSaveConfig() }
+    }
+    @Published var doubaoGuardianEnabled: Bool = true {
         didSet { scheduleSaveConfig() }
     }
     @Published var expandDirection: ExpandDirection = .right {
@@ -817,6 +821,7 @@ final class CommandStore: ObservableObject {
             visibilityMode = .alwaysOn
             followActiveWindow = true
             autoFocusChatInput = true
+            doubaoGuardianEnabled = true
             expandDirection = .right
             preferredProfile = .auto
             whitelistedBundleIds = []
@@ -840,6 +845,7 @@ final class CommandStore: ObservableObject {
         visibilityMode = cfg.visibilityMode ?? .alwaysOn
         followActiveWindow = cfg.followActiveWindow ?? true
         autoFocusChatInput = cfg.autoFocusChatInput ?? true
+        doubaoGuardianEnabled = cfg.doubaoGuardianEnabled ?? true
         expandDirection = cfg.expandDirection ?? .right
         preferredProfile = cfg.preferredProfile ?? .auto
         whitelistedBundleIds = cfg.whitelistedBundleIds ?? []
@@ -862,6 +868,7 @@ final class CommandStore: ObservableObject {
             visibilityMode: visibilityMode,
             followActiveWindow: followActiveWindow,
             autoFocusChatInput: autoFocusChatInput,
+            doubaoGuardianEnabled: doubaoGuardianEnabled,
             expandDirection: expandDirection,
             preferredProfile: preferredProfile,
             whitelistedBundleIds: whitelistedBundleIds,

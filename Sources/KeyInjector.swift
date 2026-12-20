@@ -23,6 +23,14 @@ enum KeyInjector {
     private static var voiceLaunchGeneration: Int = 0
     private static var didAttemptPostGrantRelaunch: Bool = false
 
+    // DoubaoGuardian runtime state (zero-polling, event-driven)
+    private static var isDoubaoGuardianActive: Bool = false
+    private static var guardianTargetAppProvider: (() -> NSRunningApplication?)? = nil
+    private static var guardianObserversInstalled: Bool = false
+    private static var lastGlobalInjectedDoubaoPid: pid_t = 0
+    private static var doubaoLaunchTimeByPid: [pid_t: TimeInterval] = [:]
+    private static var pendingGuardianPrewarmWork: DispatchWorkItem? = nil
+
     // Overlapping clipboard-injection guard: preserves the user's TRUE original clipboard across rapid clicks
     private static var activeOriginalClipboardSnapshot: PasteboardSnapshot? = nil
     private static var clipboardRestoreGeneration: Int = 0
@@ -211,6 +219,7 @@ enum KeyInjector {
 
         // Layer 1.5 (O(1) Cache Hit -> < 0.2ms, skips 450-node BFS completely!):
         if let cachedElement = cachedChatInputByPid[pid],
+           isAXElementEnabledAndAttached(cachedElement),
            let cachedFrame = axFrame(of: cachedElement),
            cachedFrame.width >= 90, cachedFrame.height >= 16,
            cachedFrame.intersects(windowFrame) {
@@ -295,6 +304,21 @@ enum KeyInjector {
         }
         let el = ref as! AXUIElement
         return isEditableElement(el) ? el : nil
+    }
+
+    /// Rejects detached/disabled SPA DOM nodes in Electron/Chromium when switching chat tabs.
+    private static func isAXElementEnabledAndAttached(_ element: AXUIElement) -> Bool {
+        var enabledRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabledRef) == .success,
+           let enabled = enabledRef as? Bool, !enabled {
+            return false
+        }
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &winRef) != .success {
+            // Some web elements omit kAXWindowAttribute; verify role is still readable
+            return axString(element, kAXRoleAttribute) != nil
+        }
+        return true
     }
 
     private static func isEditableElement(_ el: AXUIElement) -> Bool {
@@ -793,8 +817,8 @@ enum KeyInjector {
         }
     }
 
-    private static let doubaoImeBundleId = "com.bytedance.inputmethod.doubaoime"
-    private static let doubaoImeSourceId = "com.bytedance.inputmethod.doubaoime.pinyin"
+    private nonisolated static let doubaoImeBundleId = "com.bytedance.inputmethod.doubaoime"
+    private nonisolated static let doubaoImeSourceId = "com.bytedance.inputmethod.doubaoime.pinyin"
     private static let voiceLogQueue = DispatchQueue(label: "com.local.agent-bar.voice-log", qos: .utility)
 
     /// Ephemeral hidden key panel used only as a fallback to wake macOS `imklaunchagent`
@@ -812,12 +836,168 @@ enum KeyInjector {
         let shortcutKeyCode: CGKeyCode
         let shortcutDisplay: String
 
+        /// Modifier-only keys work via `NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged)` inside DoubaoIme
+        /// WITHOUT requiring Accessibility permission on DoubaoIme.app (`global monitor installed (no AX)`).
+        var isModifierOnlyKey: Bool {
+            switch Int(shortcutKeyCode) {
+            case kVK_RightOption, kVK_Option, kVK_RightControl, kVK_Control,
+                 kVK_RightCommand, kVK_Command, kVK_RightShift, kVK_Shift, kVK_Function:
+                return true
+            default:
+                return false
+            }
+        }
+
         static let fallback = DoubaoUserConfig(
             isStartShortcutEnabled: true,
             isGlobalShortcutEnabled: false,
             shortcutKeyCode: CGKeyCode(kVK_RightOption),
             shortcutDisplay: "RightOption"
         )
+    }
+
+    // MARK: - DoubaoGuardian (Zero-Patch OS/IPC Root-Level Companion Healer for DoubaoIme v0.9.0)
+
+    /// Configures the zero-polling, event-driven Doubao Input Method companion healer:
+    /// 1) Activates DoubaoIme's built-in `ASRShortcutMonitor` (`globalMonitor.flagsChanged`) in RAM via Doubao's own
+    ///    official `DoubaoImeSettings.enableGloableASRShortcutNotification` IPC (fixing ByteDance's missing v0.9.0 UI toggle
+    ///    without touching a single byte of `DoubaoIme.app`'s Apple-signed binary!).
+    /// 2) Listens for DoubaoIme launch, unexpected crash/exit, and macOS sleep/wake so Doubao is pre-warmed and
+    ///    TTNet-connected in the background BEFORE the user clicks the voice button.
+    static func configureDoubaoGuardian(
+        enabled: Bool,
+        targetAppProvider: (() -> NSRunningApplication?)? = nil
+    ) {
+        isDoubaoGuardianActive = enabled
+        if let targetAppProvider {
+            guardianTargetAppProvider = targetAppProvider
+        }
+
+        if !guardianObserversInstalled {
+            guardianObserversInstalled = true
+            let nc = NSWorkspace.shared.notificationCenter
+
+            nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { notif in
+                let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.bundleIdentifier == doubaoImeBundleId, let pid = app?.processIdentifier else { return }
+                Task { @MainActor in
+                    doubaoLaunchTimeByPid[pid] = CACurrentMediaTime()
+                    guard isDoubaoGuardianActive else { return }
+                    logVoice("DoubaoGuardian: detected DoubaoIme launch (pid=\(pid)), scheduling GlobalASR IPC hot-enable")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) {
+                        activateDoubaoHiddenGlobalMonitor(force: true)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                        activateDoubaoHiddenGlobalMonitor(force: true)
+                    }
+                }
+            }
+
+            nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { notif in
+                let app = notif.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.bundleIdentifier == doubaoImeBundleId else { return }
+                let deadPid = app?.processIdentifier ?? 0
+                Task { @MainActor in
+                    doubaoLaunchTimeByPid.removeValue(forKey: deadPid)
+                    if lastGlobalInjectedDoubaoPid == deadPid {
+                        lastGlobalInjectedDoubaoPid = 0
+                    }
+                    guard isDoubaoGuardianActive else { return }
+                    logVoice("DoubaoGuardian: DoubaoIme exited (pid=\(deadPid)), scheduling background pre-warm")
+                    scheduleBackgroundDoubaoPrewarm(after: 1.4)
+                }
+            }
+
+            nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+                Task { @MainActor in
+                    guard isDoubaoGuardianActive else { return }
+                    logVoice("DoubaoGuardian: macOS woke from sleep, refreshing Doubao GlobalASR monitor")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        if runningDoubaoImeApp() != nil {
+                            activateDoubaoHiddenGlobalMonitor(force: true)
+                        } else {
+                            scheduleBackgroundDoubaoPrewarm(after: 0.5)
+                        }
+                    }
+                }
+            }
+        }
+
+        if enabled {
+            if let existing = runningDoubaoImeApp() {
+                if doubaoLaunchTimeByPid[existing.processIdentifier] == nil {
+                    // Already running before AgentBar started -> treat as warm
+                    doubaoLaunchTimeByPid[existing.processIdentifier] = CACurrentMediaTime() - 10.0
+                }
+                activateDoubaoHiddenGlobalMonitor(force: true)
+            } else {
+                scheduleBackgroundDoubaoPrewarm(after: 1.0)
+            }
+        }
+    }
+
+    /// Posts DoubaoIme's official `DoubaoImeSettings.enableGloableASRShortcutNotification` (`["enable": true]`)
+    /// so `DoubaoIme[0x10004eac4]` activates `ASRShortcutMonitor` (`globalMonitor.flagsChanged`) live in RAM
+    /// without altering any signed files on disk and without triggering any TCC popup.
+    @discardableResult
+    static func activateDoubaoHiddenGlobalMonitor(force: Bool = false) -> Bool {
+        guard let doubao = runningDoubaoImeApp(), doubao.isFinishedLaunching else { return false }
+        let pid = doubao.processIdentifier
+        if !force && pid == lastGlobalInjectedDoubaoPid {
+            return true
+        }
+        let cfg = readDoubaoUserConfig()
+        guard cfg.isModifierOnlyKey else { return false }
+
+        let dnc = DistributedNotificationCenter.default()
+        if !cfg.isStartShortcutEnabled {
+            dnc.postNotificationName(
+                NSNotification.Name("DoubaoImeSettings.enableStartASRShortcutNotification"),
+                object: nil,
+                userInfo: ["enable": true],
+                deliverImmediately: true
+            )
+        }
+        dnc.postNotificationName(
+            NSNotification.Name("DoubaoImeSettings.enableGloableASRShortcutNotification"),
+            object: nil,
+            userInfo: ["enable": true],
+            deliverImmediately: true
+        )
+        lastGlobalInjectedDoubaoPid = pid
+        logVoice("DoubaoGuardian: activated in-process GlobalASR monitor via official IPC (pid=\(pid), key=\(cfg.shortcutKeyCode))")
+        return true
+    }
+
+    private static func scheduleBackgroundDoubaoPrewarm(after delay: TimeInterval) {
+        pendingGuardianPrewarmWork?.cancel()
+        let work = DispatchWorkItem {
+            guard isDoubaoGuardianActive, runningDoubaoImeApp() == nil, isAccessibilityTrusted() else { return }
+            guard NSEvent.pressedMouseButtons == 0 else { return }
+            let target = guardianTargetAppProvider?()
+            let gen = voiceLaunchGeneration
+            logVoice("DoubaoGuardian: silently pre-warming stopped DoubaoIme in background")
+            respawnDoubaoViaIMK(killExisting: false, targetApp: target, autoFocus: false, generation: gen) { ready, src in
+                if ready {
+                    activateDoubaoHiddenGlobalMonitor(force: true)
+                    logVoice("DoubaoGuardian: background pre-warm succeeded (pid=\(runningDoubaoImeApp()?.processIdentifier ?? 0), src=\(src))")
+                }
+            }
+        }
+        pendingGuardianPrewarmWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Remaining seconds needed for a freshly booted `DoubaoIme` to finish initializing TTNet reachability
+    /// (prevents `openASRPanel canceled: network disconnected` during the first ~1.4s of cold boot!).
+    private static func remainingDoubaoColdBootWarmup() -> TimeInterval {
+        guard let app = runningDoubaoImeApp() else { return 0 }
+        guard let t0 = doubaoLaunchTimeByPid[app.processIdentifier] else {
+            doubaoLaunchTimeByPid[app.processIdentifier] = CACurrentMediaTime() - 10.0
+            return 0
+        }
+        let age = CACurrentMediaTime() - t0
+        return age < 1.45 ? (1.45 - age) : 0
     }
 
     private static var cachedDoubaoConfig: DoubaoUserConfig = .fallback
@@ -946,12 +1126,15 @@ enum KeyInjector {
         }
 
         let doubaoCfg = readDoubaoUserConfig()
-        if !doubaoCfg.isStartShortcutEnabled {
+        if !doubaoCfg.isStartShortcutEnabled && !isDoubaoGuardianActive {
             logVoice("ABORT: Doubao isStartASRShortcutEnable == false in Doubao user settings!")
             openDoubaoSettingsApp()
             completion(false, "豆包设置中「双击唤醒语音」已关闭，已为你打开豆包设置")
             return
         }
+
+        // Hot-enable Doubao's hidden in-process GlobalASR monitor via official IPC before triggering!
+        let globalIPCActive = isDoubaoGuardianActive ? activateDoubaoHiddenGlobalMonitor(force: false) : false
 
         let triggerKey = doubaoCfg.shortcutKeyCode
         voiceLaunchGeneration &+= 1
@@ -962,12 +1145,16 @@ enum KeyInjector {
         let targetBid = targetApp?.bundleIdentifier ?? "nil"
         let tisId = currentInputSourceID() ?? "nil"
         let existingPid = runningDoubaoImeApp()?.processIdentifier ?? 0
-        logVoice("triggerDoubaoVoice start (forceRestart=\(forceRestartService), pid=\(existingPid), tis=\(tisId), postEvent=\(postEventOK), globalASR=\(doubaoCfg.isGlobalShortcutEnabled), key=\(triggerKey)(\(doubaoCfg.shortcutDisplay)), front=\(frontBid), target=\(targetBid))")
+        logVoice("triggerDoubaoVoice start (forceRestart=\(forceRestartService), pid=\(existingPid), tis=\(tisId), postEvent=\(postEventOK), globalASR=\(doubaoCfg.isGlobalShortcutEnabled || globalIPCActive), key=\(triggerKey)(\(doubaoCfg.shortcutDisplay)), front=\(frontBid), target=\(targetBid))")
 
         func runNativeIMKRespawn(killExisting: Bool, reasonToast: String) {
             guard !isStale() else { return }
             lastHealthyDoubaoPid = 0
             lastHealthyDoubaoTime = 0
+            lastGlobalInjectedDoubaoPid = 0
+            if let tPid = targetApp?.processIdentifier {
+                invalidateCache(forPid: tPid)
+            }
             onProgress?(reasonToast)
             logVoice("runNativeIMKRespawn start (killExisting=\(killExisting), reason=\(reasonToast))")
 
@@ -981,18 +1168,22 @@ enum KeyInjector {
                 let newPid = runningDoubaoImeApp()?.processIdentifier ?? 0
                 guard ready, newPid != 0 else {
                     logVoice("runNativeIMKRespawn FAILED (wakeSource=\(wakeSource), tis=\(currentInputSourceID() ?? "nil"))")
-                    completion(false, "豆包输入法未能拉起，建议右键语音按钮打开豆包设置开启「全局语音输入」")
+                    completion(false, "豆包输入法未能拉起，请检查系统设置→键盘→输入法是否已启用豆包")
                     return
                 }
+                doubaoLaunchTimeByPid[newPid] = doubaoLaunchTimeByPid[newPid] ?? CACurrentMediaTime()
+                _ = activateDoubaoHiddenGlobalMonitor(force: true)
                 logVoice("runNativeIMKRespawn ready (newPid=\(newPid), wakeSource=\(wakeSource)), sending key=\(triggerKey) x2")
                 sendModifierDoubleTapAndVerify(keyCode: triggerKey, generation: gen, tapHold: 0.038, pressInterval: 0.148, timeout: 1.05) { appeared in
                     guard !isStale() else { return }
                     logVoice("runNativeIMKRespawn verify appeared=\(appeared) (pid=\(newPid), winSummary=\(doubaoWindowsDebugSummary()))")
                     if appeared {
-                        completion(true, killExisting ? "已重启豆包输入法并拉起语音" : "豆包语音已启动 · 再次点击即可发送")
+                        completion(true, killExisting ? "已深度修复豆包服务并拉起语音" : "豆包语音已启动 · 再次点击即可发送")
                     } else {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                        // Extra 0.65s warm-up for freshly booted TTNet reachability (`network disconnected` guard)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
                             guard !isStale() else { return }
+                            _ = activateDoubaoHiddenGlobalMonitor(force: true)
                             _ = selectDoubaoInputSourceIfNeeded()
                             ensureChatInputFocused(targetApp: targetApp, enabled: autoFocus, forceClickForIMK: true) { _ in
                                 guard !isStale() else { return }
@@ -1005,7 +1196,7 @@ enum KeyInjector {
                                         if appeared2 {
                                             completion(true, "豆包语音已启动 · 再次点击即可发送")
                                         } else {
-                                            completion(false, "豆包语音未弹出，请右键语音按钮打开豆包设置开启「全局语音输入」")
+                                            completion(false, "豆包语音未弹出，请确认网络/麦克风正常或右键打开豆包设置检查")
                                         }
                                     }
                                 }
@@ -1017,7 +1208,7 @@ enum KeyInjector {
         }
 
         if forceRestartService {
-            runNativeIMKRespawn(killExisting: true, reasonToast: "正在通过系统输入法服务重启豆包…")
+            runNativeIMKRespawn(killExisting: true, reasonToast: "正在深度重置并热激活豆包底层服务…")
             return
         }
 
@@ -1032,11 +1223,9 @@ enum KeyInjector {
             return
         }
 
-        // CRITICAL ORDER when Doubao's `isGloableASRShortcutEnable == false`:
-        // Select Doubao via TIS *BEFORE* click-focusing the chat box so that Cocoa/Electron activates
-        // `NSTextInputContext` (`IMKInputController`) directly onto DoubaoIme on that click!
         let switchedBeforeFocus = selectDoubaoInputSourceIfNeeded()
-        let needForceClick = !doubaoCfg.isGlobalShortcutEnabled || switchedBeforeFocus
+        let needForceClick = (!doubaoCfg.isGlobalShortcutEnabled && !globalIPCActive) || switchedBeforeFocus
+        let coldBootWait = remainingDoubaoColdBootWarmup()
 
         ensureChatInputFocused(
             targetApp: targetApp,
@@ -1048,8 +1237,12 @@ enum KeyInjector {
             if needForceClick {
                 postHarmlessTSMWakeKey()
             }
-            let bindDelay: TimeInterval = (switchedBeforeFocus || switchedAfter) ? 0.14 : (needForceClick ? 0.08 : 0.04)
-            logVoice("Fast path focus=\(outcome) forceClick=\(needForceClick) switched=\(switchedBeforeFocus || switchedAfter) tis=\(currentInputSourceID() ?? "nil")")
+            if isDoubaoGuardianActive {
+                _ = activateDoubaoHiddenGlobalMonitor(force: false)
+            }
+            let baseDelay: TimeInterval = (switchedBeforeFocus || switchedAfter) ? 0.14 : (needForceClick ? 0.07 : 0.03)
+            let bindDelay = max(baseDelay, coldBootWait)
+            logVoice("Fast path focus=\(outcome) forceClick=\(needForceClick) coldWait=\(String(format: "%.2f", coldBootWait)) switched=\(switchedBeforeFocus || switchedAfter) tis=\(currentInputSourceID() ?? "nil")")
 
             DispatchQueue.main.asyncAfter(deadline: .now() + bindDelay) {
                 guard !isStale() else { return }
@@ -1070,8 +1263,12 @@ enum KeyInjector {
                         return
                     }
 
-                    // Attempt 2 (NON-DESTRUCTIVE): Cycle TIS ABC -> Doubao + force real click-bind + 165ms double-tap
-                    onProgress?("正在激活豆包输入会话并重试…")
+                    // Attempt 2 (NON-DESTRUCTIVE): Flush stale AX input cache + re-inject GlobalASR IPC + force real click-bind
+                    onProgress?("正在热激活豆包全局监听并重新绑定…")
+                    if let tPid = targetApp?.processIdentifier {
+                        cachedChatInputByPid.removeValue(forKey: tPid)
+                    }
+                    _ = activateDoubaoHiddenGlobalMonitor(force: true)
                     rebindDoubaoInputSource {
                         guard !isStale() else { return }
                         ensureChatInputFocused(targetApp: targetApp, enabled: true, forceClickForIMK: true) { outcome2 in

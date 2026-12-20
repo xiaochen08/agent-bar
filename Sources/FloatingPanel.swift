@@ -1086,11 +1086,16 @@ struct FloatingBadgeView: View {
                     allowVoiceSendHover = false
                     onDoubaoVoiceStart(false)
                 }
-                Button("重启豆包输入法服务并拉起语音（修复卡死/无设置界面）") {
+                Button("一键深度修复豆包服务并拉起语音（重置 IMK + 热激活全局引擎）") {
                     allowVoiceSendHover = false
                     onDoubaoVoiceStart(true)
                 }
-                Button("打开豆包语音设置（推荐开启「全局语音输入」）…") {
+                Button(store.doubaoGuardianEnabled ? "豆包底层伴生修复守护：已开启 ✓" : "开启豆包底层伴生修复守护") {
+                    store.doubaoGuardianEnabled.toggle()
+                    KeyInjector.configureDoubaoGuardian(enabled: store.doubaoGuardianEnabled)
+                    store.showToast(store.doubaoGuardianEnabled ? "已开启豆包底层伴生修复守护" : "已关闭豆包底层守护")
+                }
+                Button("打开豆包输入法设置…") {
                     onOpenDoubaoSettings()
                 }
                 Divider()

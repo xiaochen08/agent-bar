@@ -59,6 +59,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupTrackerCallbacks()
         setupDirectionalHoverHooks()
         tracker.start()
+        KeyInjector.configureDoubaoGuardian(
+            enabled: store.doubaoGuardianEnabled,
+            targetAppProvider: { [weak self] in self?.tracker.lastExternalApp }
+        )
         updater.startAutomaticChecks()
 
         if !KeyInjector.isAccessibilityTrusted() {
@@ -1144,11 +1148,17 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openConfig.target = self
         menu.addItem(openConfig)
 
-        let doubaoCfg = KeyInjector.readDoubaoUserConfig()
+        let guardianItem = NSMenuItem(
+            title: "豆包底层伴生修复守护（官方 IPC 热激活全局语音 & 崩溃预热）",
+            action: #selector(menuToggleDoubaoGuardian),
+            keyEquivalent: ""
+        )
+        guardianItem.state = store.doubaoGuardianEnabled ? .on : .off
+        guardianItem.target = self
+        menu.addItem(guardianItem)
+
         let openDoubaoSettings = NSMenuItem(
-            title: doubaoCfg.isGlobalShortcutEnabled
-                ? "打开豆包输入法设置（全局语音已开启 ✓）…"
-                : "打开豆包输入法设置（建议开启「全局语音输入」）…",
+            title: "打开豆包输入法设置…",
             action: #selector(menuOpenDoubaoSettings),
             keyEquivalent: ""
         )
@@ -1335,6 +1345,15 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuOpenDoubaoSettings() {
         KeyInjector.openDoubaoSettingsApp()
+    }
+
+    @objc private func menuToggleDoubaoGuardian() {
+        store.doubaoGuardianEnabled.toggle()
+        KeyInjector.configureDoubaoGuardian(
+            enabled: store.doubaoGuardianEnabled,
+            targetAppProvider: { [weak self] in self?.tracker.lastExternalApp }
+        )
+        store.showToast(store.doubaoGuardianEnabled ? "已开启豆包底层伴生修复守护" : "已关闭豆包底层守护")
     }
 
     @objc private func menuRequestPermission() {

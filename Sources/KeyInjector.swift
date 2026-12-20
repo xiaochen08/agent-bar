@@ -41,6 +41,9 @@ enum KeyInjector {
         qos: .userInteractive
     )
 
+    /// Magic tag stamped onto AgentBar's own synthetic CGEvents so `VoiceInputShield` always passes them through.
+    private nonisolated static let agentBarSyntheticEventMagic: Int64 = 0x4147_4252 // "AGBR"
+
     static func cancelPendingVoiceLaunch() {
         voiceLaunchGeneration &+= 1
     }
@@ -504,6 +507,8 @@ enum KeyInjector {
                let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: targetPoint, mouseButton: .left) {
                 down.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
                 up.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
+                down.setIntegerValueField(.eventSourceUserData, value: agentBarSyntheticEventMagic)
+                up.setIntegerValueField(.eventSourceUserData, value: agentBarSyntheticEventMagic)
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
             }
@@ -1923,6 +1928,7 @@ enum KeyInjector {
         } else {
             event.flags = []
         }
+        event.setIntegerValueField(.eventSourceUserData, value: agentBarSyntheticEventMagic)
         event.post(tap: .cghidEventTap)
     }
 
@@ -1937,7 +1943,296 @@ enum KeyInjector {
         keyUp.timestamp = nowNs
         keyDown.flags = flags
         keyUp.flags = flags
+        keyDown.setIntegerValueField(.eventSourceUserData, value: agentBarSyntheticEventMagic)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: agentBarSyntheticEventMagic)
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - VoiceInputShield (Head-of-HID Anti-Interrupt Lock During Voice Dictation)
+
+    private enum ShieldMouseState {
+        case none
+        case pressingSend(downCG: CGPoint)
+        case pressingCancel(downCG: CGPoint)
+        case draggingCapsule(lastCG: CGPoint, exceededThreshold: Bool)
+        case outsideBlocked
+    }
+
+    private nonisolated(unsafe) static var shieldEventTap: CFMachPort? = nil
+    private nonisolated(unsafe) static var shieldRunLoopSource: CFRunLoopSource? = nil
+    private nonisolated(unsafe) static var shieldActive: Bool = false
+    private nonisolated(unsafe) static var shieldPrimaryScreenHeight: CGFloat = 900
+    private nonisolated(unsafe) static var shieldCapsuleAppKitRect: CGRect = .zero
+    private nonisolated(unsafe) static var shieldVoiceSendAppKitRect: CGRect = .zero
+    private nonisolated(unsafe) static var shieldVoiceCancelAppKitRect: CGRect = .zero
+    private nonisolated(unsafe) static var shieldMouseState: ShieldMouseState = .none
+    private nonisolated(unsafe) static var shieldEscStreak: Int = 0
+    private nonisolated(unsafe) static var shieldLastEscTime: TimeInterval = 0
+    private nonisolated(unsafe) static var shieldLastHintTime: TimeInterval = 0
+
+    private nonisolated(unsafe) static var shieldOnFinishAndSend: (@MainActor () -> Void)? = nil
+    private nonisolated(unsafe) static var shieldOnCancelOnly: (@MainActor () -> Void)? = nil
+    private nonisolated(unsafe) static var shieldOnBlockedHint: (@MainActor () -> Void)? = nil
+    private nonisolated(unsafe) static var shieldOnDragDelta: (@MainActor (CGPoint) -> Void)? = nil
+    private nonisolated(unsafe) static var shieldOnDragEnded: (@MainActor () -> Void)? = nil
+
+    static func configureVoiceInputShieldCallbacks(
+        onFinishAndSend: @escaping @MainActor () -> Void,
+        onCancelOnly: @escaping @MainActor () -> Void,
+        onBlockedHint: @escaping @MainActor () -> Void,
+        onDragDelta: @escaping @MainActor (CGPoint) -> Void,
+        onDragEnded: @escaping @MainActor () -> Void
+    ) {
+        shieldOnFinishAndSend = onFinishAndSend
+        shieldOnCancelOnly = onCancelOnly
+        shieldOnBlockedHint = onBlockedHint
+        shieldOnDragDelta = onDragDelta
+        shieldOnDragEnded = onDragEnded
+    }
+
+    static func updateVoiceInputShieldGeometry(
+        primaryScreenHeight: CGFloat,
+        capsuleAppKitRect: CGRect,
+        voiceSendAppKitRect: CGRect,
+        voiceCancelAppKitRect: CGRect
+    ) {
+        shieldPrimaryScreenHeight = primaryScreenHeight
+        shieldCapsuleAppKitRect = capsuleAppKitRect
+        shieldVoiceSendAppKitRect = voiceSendAppKitRect
+        shieldVoiceCancelAppKitRect = voiceCancelAppKitRect
+    }
+
+    /// Enables the `.headInsertEventTap` HID shield so NO physical key press (`keyDown`/`Shift`/`Space`/etc.)
+    /// and NO mouse click (`0x0200000A` watched by Doubao's `startMouseMonitor()`) can interrupt voice dictation.
+    /// `mouseMoved` and `scrollWheel` are excluded from the tap mask so cursor movement & code scrolling stay 100% native!
+    static func activateVoiceInputShield() {
+        guard isAccessibilityTrusted() else { return }
+        shieldMouseState = .none
+        shieldEscStreak = 0
+        shieldLastEscTime = 0
+
+        if shieldEventTap == nil {
+            let maskTypes: [CGEventType] = [
+                .keyDown, .keyUp, .flagsChanged,
+                .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+                .otherMouseDown, .otherMouseUp, .otherMouseDragged
+            ]
+            var mask: CGEventMask = 0
+            for t in maskTypes {
+                mask |= (1 << t.rawValue)
+            }
+
+            let callback: CGEventTapCallBack = { _, type, event, _ in
+                KeyInjector.handleVoiceShieldEvent(type: type, event: event)
+            }
+
+            if let tap = CGEvent.tapCreate(
+                tap: .cghidEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: nil
+            ) {
+                let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+                shieldEventTap = tap
+                shieldRunLoopSource = src
+            } else {
+                logVoice("VoiceInputShield: CGEvent.tapCreate returned nil")
+                return
+            }
+        }
+
+        shieldActive = true
+        if let tap = shieldEventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
+
+    static func deactivateVoiceInputShield() {
+        shieldActive = false
+        shieldMouseState = .none
+        shieldEscStreak = 0
+        if let tap = shieldEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+    }
+
+    private nonisolated static func handleVoiceShieldEvent(
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if shieldActive, let tap = shieldEventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard shieldActive else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Always pass AgentBar's own synthetic focus clicks & modifier double-taps straight through!
+        if event.getIntegerValueField(.eventSourceUserData) == agentBarSyntheticEventMagic {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let now = CACurrentMediaTime()
+
+        // 1) Keyboard shield: block ALL physical keys from reaching Doubao's local keyDown / shiftTap interrupters.
+        //    Emergency escape hatch: pressing Esc 3 times within 0.65s force-cancels voice and unlocks immediately.
+        if type == .keyDown || type == .keyUp || type == .flagsChanged {
+            if type == .keyDown {
+                let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+                let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+                if !isRepeat && keyCode == Int64(kVK_Escape) {
+                    if now - shieldLastEscTime <= 0.65 {
+                        shieldEscStreak += 1
+                    } else {
+                        shieldEscStreak = 1
+                    }
+                    shieldLastEscTime = now
+                    if shieldEscStreak >= 3 {
+                        shieldActive = false
+                        if let tap = shieldEventTap {
+                            CGEvent.tapEnable(tap: tap, enable: false)
+                        }
+                        DispatchQueue.main.async {
+                            shieldOnCancelOnly?()
+                        }
+                        return nil
+                    }
+                } else if !isRepeat {
+                    shieldEscStreak = 0
+                    if now - shieldLastHintTime > 3.5 {
+                        shieldLastHintTime = now
+                        DispatchQueue.main.async {
+                            shieldOnBlockedHint?()
+                        }
+                    }
+                }
+            }
+            return nil
+        }
+
+        // 2) Mouse click shield: swallow ALL mouseDown/Up/Dragged BEFORE Doubao's `startMouseMonitor()` (0x0200000A) sees them,
+        //    while handling clicks on AgentBar's Blue Send button, `×` Cancel button, and capsule dragging internally!
+        let cgPt = event.location
+        let appKitPt = CGPoint(x: cgPt.x, y: shieldPrimaryScreenHeight - cgPt.y)
+
+        switch type {
+        case .leftMouseDown:
+            if shieldVoiceCancelAppKitRect.width > 4,
+               shieldVoiceCancelAppKitRect.insetBy(dx: -4, dy: -5).contains(appKitPt) {
+                shieldMouseState = .pressingCancel(downCG: cgPt)
+            } else if shieldVoiceSendAppKitRect.width > 4,
+                      shieldVoiceSendAppKitRect.insetBy(dx: -3, dy: -5).contains(appKitPt) {
+                shieldMouseState = .pressingSend(downCG: cgPt)
+            } else if shieldCapsuleAppKitRect.width > 10,
+                      shieldCapsuleAppKitRect.insetBy(dx: -2, dy: -3).contains(appKitPt) {
+                shieldMouseState = .draggingCapsule(lastCG: cgPt, exceededThreshold: false)
+            } else {
+                shieldMouseState = .outsideBlocked
+                if now - shieldLastHintTime > 3.5 {
+                    shieldLastHintTime = now
+                    DispatchQueue.main.async {
+                        shieldOnBlockedHint?()
+                    }
+                }
+            }
+            return nil
+
+        case .leftMouseDragged:
+            switch shieldMouseState {
+            case .pressingSend(let downCG), .pressingCancel(let downCG):
+                let dx = cgPt.x - downCG.x
+                let dy = cgPt.y - downCG.y
+                if hypot(dx, dy) > 4.5 {
+                    shieldMouseState = .draggingCapsule(lastCG: cgPt, exceededThreshold: true)
+                    let delta = CGPoint(x: dx, y: -dy)
+                    DispatchQueue.main.async {
+                        shieldOnDragDelta?(delta)
+                    }
+                }
+            case .draggingCapsule(let lastCG, let exceeded):
+                let dx = cgPt.x - lastCG.x
+                let dy = cgPt.y - lastCG.y
+                if exceeded || hypot(dx, dy) > 4.5 {
+                    shieldMouseState = .draggingCapsule(lastCG: cgPt, exceededThreshold: true)
+                    let delta = CGPoint(x: dx, y: -dy)
+                    DispatchQueue.main.async {
+                        shieldOnDragDelta?(delta)
+                    }
+                }
+            default:
+                break
+            }
+            return nil
+
+        case .leftMouseUp:
+            let state = shieldMouseState
+            shieldMouseState = .none
+            switch state {
+            case .pressingSend(let downCG):
+                if hypot(cgPt.x - downCG.x, cgPt.y - downCG.y) <= 10 {
+                    shieldActive = false
+                    if let tap = shieldEventTap {
+                        CGEvent.tapEnable(tap: tap, enable: false)
+                    }
+                    DispatchQueue.main.async {
+                        shieldOnFinishAndSend?()
+                    }
+                }
+            case .pressingCancel(let downCG):
+                if hypot(cgPt.x - downCG.x, cgPt.y - downCG.y) <= 10 {
+                    shieldActive = false
+                    if let tap = shieldEventTap {
+                        CGEvent.tapEnable(tap: tap, enable: false)
+                    }
+                    DispatchQueue.main.async {
+                        shieldOnCancelOnly?()
+                    }
+                }
+            case .draggingCapsule(_, let exceeded) where exceeded:
+                DispatchQueue.main.async {
+                    shieldOnDragEnded?()
+                }
+            default:
+                break
+            }
+            return nil
+
+        case .rightMouseDown:
+            let inVoiceControls = (shieldVoiceSendAppKitRect.width > 4 && shieldVoiceSendAppKitRect.insetBy(dx: -4, dy: -5).contains(appKitPt))
+                || (shieldVoiceCancelAppKitRect.width > 4 && shieldVoiceCancelAppKitRect.insetBy(dx: -4, dy: -5).contains(appKitPt))
+            if !inVoiceControls && now - shieldLastHintTime > 3.5 {
+                shieldLastHintTime = now
+                DispatchQueue.main.async {
+                    shieldOnBlockedHint?()
+                }
+            }
+            return nil
+
+        case .rightMouseUp:
+            let inVoiceControls = (shieldVoiceSendAppKitRect.width > 4 && shieldVoiceSendAppKitRect.insetBy(dx: -4, dy: -5).contains(appKitPt))
+                || (shieldVoiceCancelAppKitRect.width > 4 && shieldVoiceCancelAppKitRect.insetBy(dx: -4, dy: -5).contains(appKitPt))
+            if inVoiceControls {
+                shieldActive = false
+                if let tap = shieldEventTap {
+                    CGEvent.tapEnable(tap: tap, enable: false)
+                }
+                DispatchQueue.main.async {
+                    shieldOnCancelOnly?()
+                }
+            }
+            return nil
+
+        default:
+            return nil
+        }
     }
 }

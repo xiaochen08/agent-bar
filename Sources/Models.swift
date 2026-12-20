@@ -172,6 +172,7 @@ struct PersistedConfig: Codable {
     var followActiveWindow: Bool?
     var autoFocusChatInput: Bool?
     var doubaoGuardianEnabled: Bool?
+    var voiceAntiInterruptLock: Bool?
     var expandDirection: ExpandDirection?
     var preferredProfile: AgentProfile?
     var whitelistedBundleIds: [String]?
@@ -221,6 +222,9 @@ final class CommandStore: ObservableObject {
         didSet { scheduleSaveConfig() }
     }
     @Published var doubaoGuardianEnabled: Bool = true {
+        didSet { scheduleSaveConfig() }
+    }
+    @Published var voiceAntiInterruptLock: Bool = true {
         didSet { scheduleSaveConfig() }
     }
     @Published var expandDirection: ExpandDirection = .right {
@@ -822,6 +826,7 @@ final class CommandStore: ObservableObject {
             followActiveWindow = true
             autoFocusChatInput = true
             doubaoGuardianEnabled = true
+            voiceAntiInterruptLock = true
             expandDirection = .right
             preferredProfile = .auto
             whitelistedBundleIds = []
@@ -846,6 +851,7 @@ final class CommandStore: ObservableObject {
         followActiveWindow = cfg.followActiveWindow ?? true
         autoFocusChatInput = cfg.autoFocusChatInput ?? true
         doubaoGuardianEnabled = cfg.doubaoGuardianEnabled ?? true
+        voiceAntiInterruptLock = cfg.voiceAntiInterruptLock ?? true
         expandDirection = cfg.expandDirection ?? .right
         preferredProfile = cfg.preferredProfile ?? .auto
         whitelistedBundleIds = cfg.whitelistedBundleIds ?? []
@@ -869,6 +875,7 @@ final class CommandStore: ObservableObject {
             followActiveWindow: followActiveWindow,
             autoFocusChatInput: autoFocusChatInput,
             doubaoGuardianEnabled: doubaoGuardianEnabled,
+            voiceAntiInterruptLock: voiceAntiInterruptLock,
             expandDirection: expandDirection,
             preferredProfile: preferredProfile,
             whitelistedBundleIds: whitelistedBundleIds,

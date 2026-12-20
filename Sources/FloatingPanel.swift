@@ -615,6 +615,20 @@ private struct PromptTriggerFrameKey: PreferenceKey {
     }
 }
 
+struct VoiceControlsFrames: Equatable {
+    var sendRect: CGRect = .zero
+    var cancelRect: CGRect = .zero
+}
+
+private struct VoiceControlsFrameKey: PreferenceKey {
+    static var defaultValue = VoiceControlsFrames()
+    static func reduce(value: inout VoiceControlsFrames, nextValue: () -> VoiceControlsFrames) {
+        let next = nextValue()
+        if next.sendRect != .zero { value.sendRect = next.sendRect }
+        if next.cancelRect != .zero { value.cancelRect = next.cancelRect }
+    }
+}
+
 // MARK: - Apple Flat Minimalist Collapsible Gemini Badge
 
 struct FloatingBadgeView: View {
@@ -623,6 +637,7 @@ struct FloatingBadgeView: View {
     let canvasSize: CGSize
     let onCapsuleFrameChanged: (CGRect) -> Void
     let onPromptTriggerFrameChanged: (CGRect) -> Void
+    let onVoiceControlsFrameChanged: (VoiceControlsFrames) -> Void
     let onRunCommand: (CommandItem, Bool?) -> Void
     let onCopyAll: () -> Void
     let onCopySelection: () -> Void
@@ -721,6 +736,14 @@ struct FloatingBadgeView: View {
         }
         .onPreferenceChange(PromptTriggerFrameKey.self) { rect in
             onPromptTriggerFrameChanged(rect)
+        }
+        .onPreferenceChange(VoiceControlsFrameKey.self) { frames in
+            onVoiceControlsFrameChanged(frames)
+        }
+        .onChange(of: store.isVoiceRecording) { recording in
+            if !recording {
+                onVoiceControlsFrameChanged(VoiceControlsFrames())
+            }
         }
         .onChange(of: uiState.isExpanded) { expanded in
             if !expanded && !uiState.isPromptDrawerOpen {
@@ -957,6 +980,9 @@ struct FloatingBadgeView: View {
             HStack(spacing: 2) {
                 ForEach(Array(store.restingSlots.enumerated()), id: \.element.id) { index, slot in
                     restingSlotButton(slot: slot, index: index)
+                    if slot == .doubaoVoice && store.isVoiceRecording && !store.isVoiceFinalizing {
+                        voiceCancelMicroButton
+                    }
                 }
             }
             .padding(.horizontal, 2)
@@ -989,6 +1015,17 @@ struct FloatingBadgeView: View {
                         isFinalizing: store.isVoiceFinalizing,
                         isHovered: isHovered,
                         showBlueSendOnHover: allowVoiceSendHover
+                    )
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: VoiceControlsFrameKey.self,
+                                value: VoiceControlsFrames(
+                                    sendRect: geo.frame(in: .named("panelCanvas")),
+                                    cancelRect: .zero
+                                )
+                            )
+                        }
                     )
                 case .cutAll:
                     Image(systemName: "scissors")
@@ -1090,6 +1127,13 @@ struct FloatingBadgeView: View {
                     allowVoiceSendHover = false
                     onDoubaoVoiceStart(true)
                 }
+                Button(store.voiceAntiInterruptLock ? "语音防打断锁定（屏蔽按键与点击）：已开启 ✓" : "开启语音防打断锁定（屏蔽按键与点击）") {
+                    store.voiceAntiInterruptLock.toggle()
+                    if !store.voiceAntiInterruptLock {
+                        KeyInjector.deactivateVoiceInputShield()
+                    }
+                    store.showToast(store.voiceAntiInterruptLock ? "已开启语音防打断锁定" : "已关闭语音防打断锁定")
+                }
                 Button(store.doubaoGuardianEnabled ? "豆包底层伴生修复守护：已开启 ✓" : "开启豆包底层伴生修复守护") {
                     store.doubaoGuardianEnabled.toggle()
                     KeyInjector.configureDoubaoGuardian(enabled: store.doubaoGuardianEnabled)
@@ -1140,6 +1184,41 @@ struct FloatingBadgeView: View {
                 store.resetRestingSlots()
             }
         }
+    }
+
+    private var voiceCancelMicroButton: some View {
+        let isHovered = (hoveredId == "__voiceCancel")
+        return Button(action: onDoubaoVoiceCancelOnly) {
+            Image(systemName: "xmark")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(isHovered ? Color.primary : Color.secondary)
+                .frame(width: 20, height: 20)
+                .background(
+                    Circle()
+                        .fill(isHovered ? Color.primary.opacity(0.14) : Color.primary.opacity(0.075))
+                )
+        }
+        .buttonStyle(.plain)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: VoiceControlsFrameKey.self,
+                    value: VoiceControlsFrames(
+                        sendRect: .zero,
+                        cancelRect: geo.frame(in: .named("panelCanvas"))
+                    )
+                )
+            }
+        )
+        .onHover { hovering in
+            hoveredId = hovering ? "__voiceCancel" : (hoveredId == "__voiceCancel" ? nil : hoveredId)
+            updateHoverHint(
+                hovering: hovering,
+                key: "__voiceCancel",
+                hint: HoverHint(badge: "仅结束不发送", description: "结束豆包语音识别并保留文字，不按回车发送（连按 3 下 Esc 也可紧急退出）")
+            )
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.85)))
     }
 
     private func triggerRestingSlot(_ slot: RestingSlot) {

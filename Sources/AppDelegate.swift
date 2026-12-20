@@ -20,6 +20,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastAnchorFrame: CGRect?
     private var latestCapsuleFrameInCanvas: CGRect = .zero
     private var latestPromptTriggerFrameInCanvas: CGRect = .zero
+    private var latestVoiceControlsInCanvas = VoiceControlsFrames()
     private var lastKnownExpandedCapsuleWidth: CGFloat = 0
     private var lastExpandedWidthSignature: Int = 0
 
@@ -88,6 +89,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             },
             onPromptTriggerFrameChanged: { [weak self] swiftUIRect in
                 self?.updatePromptTriggerHitRect(fromSwiftUIRect: swiftUIRect)
+            },
+            onVoiceControlsFrameChanged: { [weak self] frames in
+                self?.latestVoiceControlsInCanvas = frames
+                self?.syncVoiceShieldGeometry()
             },
             onRunCommand: { [weak self] item, overrideAutoSend in
                 self?.runCommand(item, overrideAutoSend: overrideAutoSend)
@@ -247,6 +252,31 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         hostingView.activeHitRects = rects
+        syncVoiceShieldGeometry()
+    }
+
+    private func syncVoiceShieldGeometry() {
+        guard let barPanel else { return }
+        let primaryH = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.screens.first?.frame.height
+            ?? 900
+        let origin = barPanel.frame.origin
+        let capScreen = latestCapsuleFrameInCanvas.width > 10
+            ? swiftUIToCanvasAppKitRect(latestCapsuleFrameInCanvas).offsetBy(dx: origin.x, dy: origin.y)
+            : .zero
+        let sendScreen = latestVoiceControlsInCanvas.sendRect.width > 4
+            ? swiftUIToCanvasAppKitRect(latestVoiceControlsInCanvas.sendRect).offsetBy(dx: origin.x, dy: origin.y)
+            : capScreen
+        let cancelScreen = latestVoiceControlsInCanvas.cancelRect.width > 4
+            ? swiftUIToCanvasAppKitRect(latestVoiceControlsInCanvas.cancelRect).offsetBy(dx: origin.x, dy: origin.y)
+            : .zero
+
+        KeyInjector.updateVoiceInputShieldGeometry(
+            primaryScreenHeight: primaryH,
+            capsuleAppKitRect: capScreen,
+            voiceSendAppKitRect: sendScreen,
+            voiceCancelAppKitRect: cancelScreen
+        )
     }
 
     // MARK: - Precision 60Hz Generalized Multi-Region Directional Hover Intent Sampler
@@ -592,6 +622,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleBarDidMove(_ notification: Notification) {
+        syncVoiceShieldGeometry()
         guard !isProgrammaticMove else { return }
         saveCurrentWindowOffsetAfterDrag()
     }
@@ -631,6 +662,26 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 height: self.latestCapsuleFrameInCanvas.height
             )
         }
+        KeyInjector.configureVoiceInputShieldCallbacks(
+            onFinishAndSend: { [weak self] in
+                self?.handleDoubaoVoiceFinishAndSend()
+            },
+            onCancelOnly: { [weak self] in
+                self?.handleDoubaoVoiceCancelOnly()
+            },
+            onBlockedHint: { [weak self] in
+                self?.store.showToast("语音防打断锁定中 · 再次点击「发送」结束（× 仅结束不发）", duration: 1.8)
+            },
+            onDragDelta: { [weak self] delta in
+                guard let self else { return }
+                let cur = self.barPanel.frame.origin
+                self.barPanel.setFrameOrigin(NSPoint(x: cur.x + delta.x, y: cur.y + delta.y))
+                self.syncVoiceShieldGeometry()
+            },
+            onDragEnded: { [weak self] in
+                self?.saveCurrentWindowOffsetAfterDrag()
+            }
+        )
     }
 
     // MARK: - Actions
@@ -726,6 +777,10 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         withAnimation(.spring(response: 0.30, dampingFraction: 0.72)) {
             store.isVoiceRecording = true
         }
+        syncVoiceShieldGeometry()
+        if store.voiceAntiInterruptLock {
+            KeyInjector.activateVoiceInputShield()
+        }
         KeyInjector.triggerDoubaoVoice(
             targetApp: tracker.lastExternalApp,
             autoFocus: store.autoFocusChatInput,
@@ -736,8 +791,13 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] ok, msg in
             guard let self else { return }
             if ok {
+                self.syncVoiceShieldGeometry()
+                if self.store.voiceAntiInterruptLock {
+                    KeyInjector.activateVoiceInputShield()
+                }
                 self.startVoiceOverlayStateSync()
             } else {
+                KeyInjector.deactivateVoiceInputShield()
                 self.stopVoiceOverlayStateSync()
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
                     self.store.isVoiceRecording = false
@@ -749,6 +809,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func handleDoubaoVoiceFinishAndSend() {
         guard !store.isVoiceFinalizing else { return }
+        KeyInjector.deactivateVoiceInputShield()
         KeyInjector.cancelPendingVoiceLaunch()
         stopVoiceOverlayStateSync()
         closePicker()
@@ -772,6 +833,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleDoubaoVoiceCancelOnly() {
+        KeyInjector.deactivateVoiceInputShield()
         KeyInjector.cancelPendingVoiceLaunch()
         stopVoiceOverlayStateSync()
         closePicker()
@@ -824,6 +886,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         voiceOverlayMissingStreak += 1
         if voiceOverlayMissingStreak >= 2 {
+            KeyInjector.deactivateVoiceInputShield()
             stopVoiceOverlayStateSync()
             withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
                 store.isVoiceRecording = false
@@ -1148,6 +1211,15 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         openConfig.target = self
         menu.addItem(openConfig)
 
+        let antiInterruptItem = NSMenuItem(
+            title: "语音防打断锁定（录音中屏蔽按键与点击，仅点发送结束）",
+            action: #selector(menuToggleVoiceAntiInterrupt),
+            keyEquivalent: ""
+        )
+        antiInterruptItem.state = store.voiceAntiInterruptLock ? .on : .off
+        antiInterruptItem.target = self
+        menu.addItem(antiInterruptItem)
+
         let guardianItem = NSMenuItem(
             title: "豆包底层伴生修复守护（官方 IPC 热激活全局语音 & 崩溃预热）",
             action: #selector(menuToggleDoubaoGuardian),
@@ -1354,6 +1426,14 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             targetAppProvider: { [weak self] in self?.tracker.lastExternalApp }
         )
         store.showToast(store.doubaoGuardianEnabled ? "已开启豆包底层伴生修复守护" : "已关闭豆包底层守护")
+    }
+
+    @objc private func menuToggleVoiceAntiInterrupt() {
+        store.voiceAntiInterruptLock.toggle()
+        if !store.voiceAntiInterruptLock {
+            KeyInjector.deactivateVoiceInputShield()
+        }
+        store.showToast(store.voiceAntiInterruptLock ? "已开启语音防打断锁定" : "已关闭语音防打断锁定")
     }
 
     @objc private func menuRequestPermission() {

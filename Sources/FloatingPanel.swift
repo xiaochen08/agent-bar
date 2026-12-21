@@ -5,8 +5,15 @@ import SwiftUI
 
 final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
     /// Active interactive rects in AppKit bottom-left view coordinates (capsule + hover-revealed prompt trigger pill).
-    /// Pixels outside these rects pass straight through to the app underneath.
+    /// Pixels outside these rects reject in-window hit-testing.
     var activeHitRects: [CGRect] = []
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = CGColor.clear
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
@@ -17,6 +24,32 @@ final class ClickThroughHostingView<Content: View>: NSHostingView<Content> {
             return nil
         }
         return super.hitTest(point)
+    }
+}
+
+// MARK: - 100% WindowServer Click-Through Status / Tooltip Overlay Panel
+
+final class TooltipOverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        isFloatingPanel = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        hidesOnDeactivate = false
+        // Hardware WindowServer pass-through: Toasts & Hover Tooltips can NEVER block clicks, text selection, or scroll!
+        ignoresMouseEvents = true
+        backgroundColor = .clear
+        isOpaque = false
+        hasShadow = false
+        animationBehavior = .none
     }
 }
 
@@ -57,6 +90,11 @@ final class NonActivatingPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
+            if let contentView, contentView.hitTest(event.locationInWindow) == nil {
+                mouseDownScreenLoc = nil
+                didExceedDragThreshold = false
+                return
+            }
             mouseDownScreenLoc = NSEvent.mouseLocation
             mouseDownWindowOrigin = frame.origin
             didExceedDragThreshold = false
@@ -294,6 +332,11 @@ private struct GeminiBadgeOrbView: View {
 
 // MARK: - Shared Expansion Controller (Directional Hover Intent)
 
+struct HoverHint: Equatable {
+    let badge: String?
+    let description: String
+}
+
 @MainActor
 final class BadgeUIState: ObservableObject {
     @Published var isExpanded: Bool = false
@@ -301,6 +344,9 @@ final class BadgeUIState: ObservableObject {
     @Published var isPickerOpen: Bool = false
     @Published var isPromptDrawerOpen: Bool = false
     @Published var isContextMenuOpen: Bool = false
+    @Published var hoverHint: HoverHint? = nil
+    /// Tight dynamic panel canvas size: ~160x54 when collapsed (zero ghost area!), expanding to 760x88 only while open.
+    @Published var activeCanvasSize: CGSize = CGSize(width: 168, height: 54)
 
     /// Called by BadgeUIState whenever expansion state changes so AppDelegate can attach/detach
     /// the lightweight directional mouse-intent monitor.
@@ -591,12 +637,7 @@ final class ClickDisambiguator: ObservableObject {
     }
 }
 
-// MARK: - Hover Hint Model & Capsule Frame PreferenceKey
-
-private struct HoverHint: Equatable {
-    let badge: String?
-    let description: String
-}
+// MARK: - Capsule & Controls Frame PreferenceKeys
 
 private struct CapsuleFrameKey: PreferenceKey {
     static var defaultValue: CGRect = .zero
@@ -631,10 +672,94 @@ private struct VoiceControlsFrameKey: PreferenceKey {
 
 // MARK: - Apple Flat Minimalist Collapsible Gemini Badge
 
-struct FloatingBadgeView: View {
+struct FloatingTooltipOverlayView: View {
     @ObservedObject var store: CommandStore
     @ObservedObject var uiState: BadgeUIState
-    let canvasSize: CGSize
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var expandsLeft: Bool {
+        store.expandDirection == .left
+    }
+
+    private var surfaceColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.125, green: 0.125, blue: 0.135).opacity(0.95)
+            : Color(red: 0.992, green: 0.992, blue: 0.996).opacity(0.96)
+    }
+
+    private var hairlineBorderColor: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.11)
+            : Color.black.opacity(0.085)
+    }
+
+    private var shadowColor: Color {
+        colorScheme == .dark
+            ? Color.black.opacity(0.38)
+            : Color.black.opacity(0.10)
+    }
+
+    var body: some View {
+        ZStack(alignment: expandsLeft ? .bottomTrailing : .bottomLeading) {
+            Color.clear
+            if let toast = store.toastMessage {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(store.toastIsWarning ? Color.orange : Color.green)
+                        .frame(width: 6, height: 6)
+                    Text(toast)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(pillBackground)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            } else if let hint = uiState.hoverHint {
+                HStack(spacing: 6) {
+                    if let badge = hint.badge, !badge.isEmpty {
+                        Text(badge)
+                            .font(.system(size: 11, weight: .semibold, design: badge.hasPrefix("/") ? .monospaced : .default))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Text(hint.description)
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth: 484, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(pillBackground)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: expandsLeft ? .bottomTrailing : .bottomLeading)
+        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: store.toastMessage)
+        .animation(.spring(response: 0.24, dampingFraction: 0.80), value: uiState.hoverHint)
+    }
+
+    private var pillBackground: some View {
+        Capsule(style: .continuous)
+            .fill(surfaceColor)
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(hairlineBorderColor, lineWidth: 0.6)
+            )
+            .shadow(color: shadowColor, radius: 4, x: 0, y: 1.5)
+    }
+}
+
+struct FloatingBadgeView: View {
+    static let outerPadding: CGFloat = 6
+
+    @ObservedObject var store: CommandStore
+    @ObservedObject var uiState: BadgeUIState
     let onCapsuleFrameChanged: (CGRect) -> Void
     let onPromptTriggerFrameChanged: (CGRect) -> Void
     let onVoiceControlsFrameChanged: (VoiceControlsFrames) -> Void
@@ -656,7 +781,6 @@ struct FloatingBadgeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var clicker = ClickDisambiguator()
     @State private var hoveredId: String? = nil
-    @State private var hoverHint: HoverHint? = nil
     @State private var allowVoiceSendHover: Bool = false
 
     private var expandsLeft: Bool {
@@ -685,26 +809,27 @@ struct FloatingBadgeView: View {
         store.expandedTrayCommands
     }
 
+    @inline(__always)
+    private func toAppKitCanvasRect(_ swiftUIRect: CGRect, canvasHeight: CGFloat) -> CGRect {
+        guard swiftUIRect != .zero, swiftUIRect.width > 0, swiftUIRect.height > 0 else { return .zero }
+        return CGRect(
+            x: swiftUIRect.minX,
+            y: canvasHeight - swiftUIRect.maxY,
+            width: swiftUIRect.width,
+            height: swiftUIRect.height
+        )
+    }
+
     var body: some View {
-        ZStack(alignment: expandsLeft ? .bottomTrailing : .bottomLeading) {
+        let canvasW = uiState.activeCanvasSize.width
+        let canvasH = uiState.activeCanvasSize.height
+
+        return ZStack(alignment: expandsLeft ? .bottomTrailing : .bottomLeading) {
             Color.clear
 
             VStack(alignment: expandsLeft ? .trailing : .leading, spacing: 7) {
-                // Top row: Hover-revealed "固定提示词" trigger pill (only visible while expanded) + Tooltip/Toast
-                HStack(spacing: 8) {
-                    if expandsLeft {
-                        topFloatingPill
-                            .allowsHitTesting(false)
-                        if uiState.isExpanded || uiState.isPromptDrawerOpen {
-                            promptDrawerTriggerPill
-                        }
-                    } else {
-                        if uiState.isExpanded || uiState.isPromptDrawerOpen {
-                            promptDrawerTriggerPill
-                        }
-                        topFloatingPill
-                            .allowsHitTesting(false)
-                    }
+                if uiState.isExpanded || uiState.isPromptDrawerOpen {
+                    promptDrawerTriggerPill
                 }
 
                 // Main Apple Flat Capsule (pure "/" slash commands)
@@ -719,26 +844,27 @@ struct FloatingBadgeView: View {
                     )
                     .onHover { hovering in
                         if !hovering && hoveredId != "__promptDrawer" {
-                            withAnimation(.easeOut(duration: 0.10)) {
-                                hoverHint = nil
-                                hoveredId = nil
-                            }
+                            uiState.hoverHint = nil
+                            hoveredId = nil
                         }
                     }
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
+            .padding(.horizontal, Self.outerPadding)
+            .padding(.bottom, Self.outerPadding)
         }
-        .frame(width: canvasSize.width, height: canvasSize.height)
+        .frame(width: canvasW, height: canvasH)
         .coordinateSpace(name: "panelCanvas")
         .onPreferenceChange(CapsuleFrameKey.self) { rect in
-            onCapsuleFrameChanged(rect)
+            onCapsuleFrameChanged(toAppKitCanvasRect(rect, canvasHeight: canvasH))
         }
         .onPreferenceChange(PromptTriggerFrameKey.self) { rect in
-            onPromptTriggerFrameChanged(rect)
+            onPromptTriggerFrameChanged(toAppKitCanvasRect(rect, canvasHeight: canvasH))
         }
         .onPreferenceChange(VoiceControlsFrameKey.self) { frames in
-            onVoiceControlsFrameChanged(frames)
+            onVoiceControlsFrameChanged(VoiceControlsFrames(
+                sendRect: toAppKitCanvasRect(frames.sendRect, canvasHeight: canvasH),
+                cancelRect: toAppKitCanvasRect(frames.cancelRect, canvasHeight: canvasH)
+            ))
         }
         .onChange(of: store.isVoiceRecording) { recording in
             if !recording {
@@ -748,10 +874,11 @@ struct FloatingBadgeView: View {
         .onChange(of: uiState.isExpanded) { expanded in
             if !expanded && !uiState.isPromptDrawerOpen {
                 onPromptTriggerFrameChanged(.zero)
+                if hoveredId == nil {
+                    uiState.hoverHint = nil
+                }
             }
         }
-        .animation(.spring(response: 0.30, dampingFraction: 0.78), value: store.toastMessage)
-        .animation(.spring(response: 0.26, dampingFraction: 0.80), value: hoverHint)
         .animation(.spring(response: 0.38, dampingFraction: 0.72), value: store.restingSlots)
     }
 
@@ -791,7 +918,7 @@ struct FloatingBadgeView: View {
                         Capsule(style: .continuous)
                             .strokeBorder(active ? Color.clear : hairlineBorderColor, lineWidth: 0.65)
                     )
-                    .shadow(color: shadowColor, radius: 7, x: 0, y: 2)
+                    .shadow(color: shadowColor, radius: 3.5, x: 0, y: 1.5)
             )
             .scaleEffect(isHovered ? 1.04 : 1.0)
             .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isHovered)
@@ -823,62 +950,6 @@ struct FloatingBadgeView: View {
                 removal: .opacity.combined(with: .offset(y: 4))
             )
         )
-    }
-
-    // MARK: - Instant Top Tooltip / Toast Pill
-
-    @ViewBuilder
-    private var topFloatingPill: some View {
-        if let toast = store.toastMessage {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(store.toastIsWarning ? Color.orange : Color.green)
-                    .frame(width: 6, height: 6)
-                Text(toast)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(topPillBackground)
-            .transition(.asymmetric(
-                insertion: .opacity.combined(with: .offset(y: 4)).combined(with: .scale(scale: 0.95)),
-                removal: .opacity
-            ))
-        } else if let hint = hoverHint {
-            HStack(spacing: 6) {
-                if let badge = hint.badge, !badge.isEmpty {
-                    Text(badge)
-                        .font(.system(size: 11, weight: .semibold, design: badge.hasPrefix("/") ? .monospaced : .default))
-                        .foregroundStyle(Color.accentColor)
-                }
-                Text(hint.description)
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(.primary.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .frame(maxWidth: 480, alignment: .leading)
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(topPillBackground)
-            .transition(.asymmetric(
-                insertion: .opacity.combined(with: .offset(y: 4)).combined(with: .scale(scale: 0.96)),
-                removal: .opacity
-            ))
-        }
-    }
-
-    private var topPillBackground: some View {
-        Capsule(style: .continuous)
-            .fill(surfaceColor)
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(hairlineBorderColor, lineWidth: 0.6)
-            )
-            .shadow(color: shadowColor, radius: 8, x: 0, y: 2)
     }
 
     // MARK: - Main Collapsible Capsule
@@ -921,7 +992,7 @@ struct FloatingBadgeView: View {
             Capsule(style: .continuous)
                 .strokeBorder(hairlineBorderColor, lineWidth: 0.65)
         )
-        .shadow(color: shadowColor, radius: uiState.isExpanded ? 15 : 10, x: 0, y: uiState.isExpanded ? 5 : 3)
+        .shadow(color: shadowColor, radius: uiState.isExpanded ? 4.5 : 3.0, x: 0, y: uiState.isExpanded ? 2.0 : 1.0)
         .animation(
             uiState.isExpanded
                 ? .spring(response: 0.38, dampingFraction: 0.72, blendDuration: 0.06)
@@ -1434,9 +1505,9 @@ struct FloatingBadgeView: View {
 
     private func updateHoverHint(hovering: Bool, key: String, hint: HoverHint) {
         if hovering {
-            hoverHint = hint
+            uiState.hoverHint = hint
         } else if hoveredId == nil || hoveredId == key {
-            hoverHint = nil
+            uiState.hoverHint = nil
         }
     }
 

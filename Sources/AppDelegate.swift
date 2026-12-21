@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ServiceManagement
 import SwiftUI
 
@@ -10,19 +11,26 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var updater: GitHubUpdater!
     private var tracker: WindowTracker!
     private var barPanel: NonActivatingPanel!
+    private var tooltipPanel: TooltipOverlayPanel!
     private var hostingView: ClickThroughHostingView<FloatingBadgeView>!
     private var pickerPanel: CommandPickerPanel?
     private var promptDrawerPanel: CommandPickerPanel?
     private var statusItem: NSStatusItem!
+    private var cancellables = Set<AnyCancellable>()
 
     private var isProgrammaticMove = false
     private var isUserHidden = false
     private var lastAnchorFrame: CGRect?
+    /// Stored directly in AppKit bottom-left canvas coordinates (`(0,0)` = bottom-left of `barPanel`).
     private var latestCapsuleFrameInCanvas: CGRect = .zero
     private var latestPromptTriggerFrameInCanvas: CGRect = .zero
     private var latestVoiceControlsInCanvas = VoiceControlsFrames()
     private var lastKnownExpandedCapsuleWidth: CGFloat = 0
+    private var lastKnownCollapsedCapsuleWidth: CGFloat = 0
     private var lastExpandedWidthSignature: Int = 0
+    private var isCollapseAnimationInFlight = false
+    private var collapsedWidthSettleUntil: TimeInterval = 0
+    private var collapseShrinkWorkItem: DispatchWorkItem?
 
     private var hoverSamplerTimer: Timer?
     // Zero-allocation fixed 4-slot ring buffer for 60Hz hover velocity sampling
@@ -43,9 +51,12 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastAutoResumeTime: TimeInterval = 0
     private var shieldReFrontWorkItem: DispatchWorkItem?
 
-    /// Transparent canvas wide enough to smoothly spring-expand without window-resizing jank.
-    /// Pixels outside the rendered capsule are 100% click-through via ClickThroughHostingView.
-    private let canvasSize = CGSize(width: 760, height: 96)
+    /// Full width/height used ONLY while `uiState.isExpanded || uiState.isPromptDrawerOpen` is active.
+    /// While collapsed, `barPanel` physically shrinks to `~156x54` (exact badge size) so ZERO invisible ghost
+    /// area ever exists over the underlying chat input box or editor!
+    private let expandedCanvasSize = CGSize(width: 760, height: 88)
+    private let collapsedCanvasHeight: CGFloat = 54
+    private let tooltipPanelSize = CGSize(width: 504, height: 38)
 
     static func main() {
         let app = NSApplication.shared
@@ -59,6 +70,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater = GitHubUpdater(store: store)
         tracker = WindowTracker(store: store)
         setupBarPanel()
+        setupTooltipPanel()
+        setupReactivePanelObservers()
         setupKeyInjectorHooks()
         setupStatusBarMenu()
         setupTrackerCallbacks()
@@ -77,8 +90,93 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Setup Floating Badge Panel
 
+    private func estimatedCollapsedPanelWidth(forVoiceRecording recording: Bool? = nil) -> CGFloat {
+        let isRec = recording ?? store.isVoiceRecording
+        if lastKnownCollapsedCapsuleWidth > 36 {
+            let extraVoiceHeadroom: CGFloat = (isRec && lastKnownCollapsedCapsuleWidth < 175) ? 54 : 0
+            return ceil(lastKnownCollapsedCapsuleWidth + FloatingBadgeView.outerPadding * 2 + extraVoiceHeadroom)
+        }
+        let slotEstimate = CGFloat(store.restingSlots.count) * 32 + 54 + (isRec ? 48 : 0)
+        return max(148, ceil(slotEstimate + FloatingBadgeView.outerPadding * 2))
+    }
+
+    private func targetCollapsedPanelSize(forVoiceRecording recording: Bool? = nil) -> CGSize {
+        CGSize(width: estimatedCollapsedPanelWidth(forVoiceRecording: recording), height: collapsedCanvasHeight)
+    }
+
+    /// Resizes `barPanel` while keeping its visual anchor corner (`bottomLeading` when `.right`, `bottomTrailing` when `.left`)
+    /// pinned at the EXACT same screen pixel (`0.0pt` visual shift!) and flushing WindowServer's cached alpha hit-mask.
+    private func resizeBarPanel(to targetSize: CGSize, flushShadowMask: Bool = true) {
+        guard let barPanel else { return }
+        let roundedSize = CGSize(width: ceil(targetSize.width), height: ceil(targetSize.height))
+        let oldFrame = barPanel.frame
+        let sizeChanged = abs(oldFrame.width - roundedSize.width) > 0.5 || abs(oldFrame.height - roundedSize.height) > 0.5
+        if uiState.activeCanvasSize != roundedSize {
+            uiState.activeCanvasSize = roundedSize
+        }
+        guard sizeChanged else {
+            if flushShadowMask {
+                barPanel.invalidateShadow()
+            }
+            return
+        }
+
+        let newOriginX: CGFloat
+        if store.expandDirection == .left {
+            newOriginX = oldFrame.maxX - roundedSize.width
+            let dx = roundedSize.width - oldFrame.width
+            if latestCapsuleFrameInCanvas.width > 0 {
+                latestCapsuleFrameInCanvas.origin.x += dx
+            }
+            if latestPromptTriggerFrameInCanvas.width > 0 {
+                latestPromptTriggerFrameInCanvas.origin.x += dx
+            }
+            if latestVoiceControlsInCanvas.sendRect.width > 0 {
+                latestVoiceControlsInCanvas.sendRect.origin.x += dx
+            }
+            if latestVoiceControlsInCanvas.cancelRect.width > 0 {
+                latestVoiceControlsInCanvas.cancelRect.origin.x += dx
+            }
+        } else {
+            newOriginX = oldFrame.minX
+        }
+
+        let newFrame = CGRect(x: newOriginX, y: oldFrame.minY, width: roundedSize.width, height: roundedSize.height)
+        isProgrammaticMove = true
+        barPanel.setFrame(newFrame, display: true)
+        isProgrammaticMove = false
+        if flushShadowMask {
+            barPanel.invalidateShadow()
+        }
+        rebuildActiveHitRects()
+        syncTooltipOverlayVisibilityAndPosition()
+    }
+
+    private func expandBarPanelCanvasIfNeeded() {
+        collapseShrinkWorkItem?.cancel()
+        collapseShrinkWorkItem = nil
+        isCollapseAnimationInFlight = false
+        resizeBarPanel(to: expandedCanvasSize, flushShadowMask: false)
+    }
+
+    private func scheduleBarPanelCollapseShrink(after delay: TimeInterval = 0.34) {
+        collapseShrinkWorkItem?.cancel()
+        isCollapseAnimationInFlight = true
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.collapseShrinkWorkItem = nil
+            self.isCollapseAnimationInFlight = false
+            guard !self.uiState.isExpanded, !self.uiState.isPromptDrawerOpen else { return }
+            self.resizeBarPanel(to: self.targetCollapsedPanelSize(), flushShadowMask: true)
+        }
+        collapseShrinkWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func setupBarPanel() {
-        let initialFrame = defaultScreenPosition()
+        let initialSize = targetCollapsedPanelSize()
+        uiState.activeCanvasSize = initialSize
+        let initialFrame = defaultScreenPosition(for: initialSize)
         barPanel = NonActivatingPanel(contentRect: initialFrame)
         barPanel.onWindowDragEnded = { [weak self] in
             self?.saveCurrentWindowOffsetAfterDrag()
@@ -87,12 +185,11 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let badgeView = FloatingBadgeView(
             store: store,
             uiState: uiState,
-            canvasSize: canvasSize,
-            onCapsuleFrameChanged: { [weak self] swiftUIRect in
-                self?.updateCapsuleHitRect(fromSwiftUIRect: swiftUIRect)
+            onCapsuleFrameChanged: { [weak self] appKitRect in
+                self?.updateCapsuleHitRect(fromAppKitCanvasRect: appKitRect)
             },
-            onPromptTriggerFrameChanged: { [weak self] swiftUIRect in
-                self?.updatePromptTriggerHitRect(fromSwiftUIRect: swiftUIRect)
+            onPromptTriggerFrameChanged: { [weak self] appKitRect in
+                self?.updatePromptTriggerHitRect(fromAppKitCanvasRect: appKitRect)
             },
             onVoiceControlsFrameChanged: { [weak self] frames in
                 self?.latestVoiceControlsInCanvas = frames
@@ -144,13 +241,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
 
         hostingView = ClickThroughHostingView(rootView: badgeView)
-        hostingView.frame = NSRect(origin: .zero, size: canvasSize)
+        hostingView.frame = NSRect(origin: .zero, size: initialSize)
         hostingView.autoresizingMask = [.width, .height]
-        hostingView.activeHitRects = [
-            store.expandDirection == .right
-                ? CGRect(x: 4, y: 4, width: 165, height: 52)
-                : CGRect(x: canvasSize.width - 169, y: 4, width: 165, height: 52)
-        ]
+        hostingView.activeHitRects = [CGRect(origin: .zero, size: initialSize)]
         barPanel.contentView = hostingView
 
         NotificationCenter.default.addObserver(
@@ -161,24 +254,138 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
-    private func updateCapsuleHitRect(fromSwiftUIRect swiftUIRect: CGRect) {
-        guard swiftUIRect.width > 10, swiftUIRect.height > 10 else { return }
-        latestCapsuleFrameInCanvas = swiftUIRect
-        if uiState.isExpanded && swiftUIRect.width > 180 {
+    private func setupTooltipPanel() {
+        tooltipPanel = TooltipOverlayPanel(contentRect: NSRect(origin: .zero, size: tooltipPanelSize))
+        let tipView = FloatingTooltipOverlayView(store: store, uiState: uiState)
+        let tipHosting = NSHostingView(rootView: tipView)
+        tipHosting.frame = NSRect(origin: .zero, size: tooltipPanelSize)
+        tipHosting.autoresizingMask = [.width, .height]
+        tooltipPanel.contentView = tipHosting
+    }
+
+    private func setupReactivePanelObservers() {
+        Publishers.CombineLatest(store.$toastMessage, uiState.$hoverHint)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _, _ in
+                self?.syncTooltipOverlayVisibilityAndPosition()
+            }
+            .store(in: &cancellables)
+
+        store.$isVoiceRecording
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] recording in
+                guard let self, !self.uiState.isExpanded, !self.uiState.isPromptDrawerOpen, !self.isCollapseAnimationInFlight else { return }
+                self.collapsedWidthSettleUntil = CACurrentMediaTime() + 0.36
+                if recording {
+                    // Pre-widen collapsed capsule immediately so waveform + `×` button spring open without clipping
+                    let preW = max(self.barPanel.frame.width, self.targetCollapsedPanelSize(forVoiceRecording: true).width)
+                    self.resizeBarPanel(to: CGSize(width: preW, height: self.collapsedCanvasHeight), flushShadowMask: false)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.37) { [weak self] in
+                    guard let self, !self.uiState.isExpanded, !self.uiState.isPromptDrawerOpen, !self.isCollapseAnimationInFlight else { return }
+                    let exactW = self.latestCapsuleFrameInCanvas.width > 30
+                        ? ceil(self.latestCapsuleFrameInCanvas.width + FloatingBadgeView.outerPadding * 2)
+                        : self.targetCollapsedPanelSize(forVoiceRecording: self.store.isVoiceRecording).width
+                    self.resizeBarPanel(to: CGSize(width: exactW, height: self.collapsedCanvasHeight), flushShadowMask: true)
+                }
+            }
+            .store(in: &cancellables)
+
+        store.$restingSlots
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.lastKnownCollapsedCapsuleWidth = 0
+                self.collapsedWidthSettleUntil = CACurrentMediaTime() + 0.40
+                if !self.uiState.isExpanded && !self.uiState.isPromptDrawerOpen && !self.isCollapseAnimationInFlight {
+                    let preW = max(self.barPanel.frame.width, self.targetCollapsedPanelSize().width)
+                    self.resizeBarPanel(to: CGSize(width: preW, height: self.collapsedCanvasHeight), flushShadowMask: false)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.41) { [weak self] in
+                        guard let self, !self.uiState.isExpanded, !self.uiState.isPromptDrawerOpen, !self.isCollapseAnimationInFlight else { return }
+                        let exactW = self.latestCapsuleFrameInCanvas.width > 30
+                            ? ceil(self.latestCapsuleFrameInCanvas.width + FloatingBadgeView.outerPadding * 2)
+                            : self.targetCollapsedPanelSize().width
+                        self.resizeBarPanel(to: CGSize(width: exactW, height: self.collapsedCanvasHeight), flushShadowMask: true)
+                    }
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func syncTooltipOverlayVisibilityAndPosition() {
+        guard let tooltipPanel, let barPanel else { return }
+        let shouldShow = !isUserHidden && barPanel.isVisible && (store.toastMessage != nil || uiState.hoverHint != nil)
+        guard shouldShow else {
+            if tooltipPanel.isVisible {
+                tooltipPanel.orderOut(nil)
+            }
+            return
+        }
+
+        let barFrame = barPanel.frame
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(barFrame) })?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let hasPromptPill = uiState.isExpanded || uiState.isPromptDrawerOpen
+        let promptSpan: CGFloat
+        if hasPromptPill {
+            let pw = latestPromptTriggerFrameInCanvas.width > 10
+                ? latestPromptTriggerFrameInCanvas.width
+                : (store.fixedPrompts.isEmpty ? 76 : 92)
+            promptSpan = pw + 6
+        } else {
+            promptSpan = 0
+        }
+
+        var tipX: CGFloat
+        if store.expandDirection == .left {
+            tipX = barFrame.maxX - promptSpan - tooltipPanelSize.width
+        } else {
+            tipX = barFrame.minX + promptSpan
+        }
+        tipX = max(screen.minX + 6, min(tipX, screen.maxX - tooltipPanelSize.width - 6))
+        let tipY = min(screen.maxY - tooltipPanelSize.height - 4, barFrame.minY + 49)
+
+        tooltipPanel.setFrame(CGRect(x: tipX, y: tipY, width: tooltipPanelSize.width, height: tooltipPanelSize.height), display: true)
+        if !tooltipPanel.isVisible {
+            tooltipPanel.orderFrontRegardless()
+        }
+    }
+
+    private func updateCapsuleHitRect(fromAppKitCanvasRect appKitRect: CGRect) {
+        guard appKitRect.width > 10, appKitRect.height > 10 else { return }
+        latestCapsuleFrameInCanvas = appKitRect
+
+        if uiState.isExpanded && appKitRect.width > 180 {
             let sig = expandedLayoutSignature()
             if sig != lastExpandedWidthSignature {
                 lastExpandedWidthSignature = sig
-                lastKnownExpandedCapsuleWidth = swiftUIRect.width
-            } else if swiftUIRect.width > lastKnownExpandedCapsuleWidth {
-                lastKnownExpandedCapsuleWidth = swiftUIRect.width
+                lastKnownExpandedCapsuleWidth = appKitRect.width
+            } else if appKitRect.width > lastKnownExpandedCapsuleWidth {
+                lastKnownExpandedCapsuleWidth = appKitRect.width
+            }
+        } else if !uiState.isExpanded && !uiState.isPromptDrawerOpen && !isCollapseAnimationInFlight && appKitRect.width < 320 {
+            lastKnownCollapsedCapsuleWidth = appKitRect.width
+            let desiredW = ceil(appKitRect.width + FloatingBadgeView.outerPadding * 2)
+            let needsImmediateGrow = desiredW > barPanel.frame.width + 0.5
+            let canShrinkNow = CACurrentMediaTime() >= collapsedWidthSettleUntil && (barPanel.frame.width - desiredW) > 1.5
+            if needsImmediateGrow || canShrinkNow {
+                resizeBarPanel(to: CGSize(width: desiredW, height: collapsedCanvasHeight), flushShadowMask: canShrinkNow)
+                return
             }
         }
         rebuildActiveHitRects()
     }
 
-    private func updatePromptTriggerHitRect(fromSwiftUIRect swiftUIRect: CGRect) {
-        latestPromptTriggerFrameInCanvas = swiftUIRect
+    private func updatePromptTriggerHitRect(fromAppKitCanvasRect appKitRect: CGRect) {
+        latestPromptTriggerFrameInCanvas = appKitRect
         rebuildActiveHitRects()
+        if uiState.isExpanded || uiState.isPromptDrawerOpen {
+            syncTooltipOverlayVisibilityAndPosition()
+        }
     }
 
     @inline(__always)
@@ -188,23 +395,13 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             + (store.isVoiceRecording ? 1 : 0)
     }
 
-    @inline(__always)
-    private func swiftUIToCanvasAppKitRect(_ swiftUIRect: CGRect) -> CGRect {
-        let appKitY = canvasSize.height - swiftUIRect.maxY
-        return CGRect(
-            x: swiftUIRect.minX,
-            y: appKitY,
-            width: swiftUIRect.width,
-            height: swiftUIRect.height
-        )
-    }
-
     /// Single source of truth for all currently active interactive UI regions in AppKit canvas coordinates (bottom-left origin).
     /// Includes a frame-1 layout fallback for the hover-revealed "提示词" trigger pill before SwiftUI's preference callback arrives.
     private func activeCanvasUIRects() -> (capsule: CGRect?, promptTrigger: CGRect?) {
+        let panelSize = barPanel?.frame.size ?? uiState.activeCanvasSize
         let capsuleRect: CGRect?
         if latestCapsuleFrameInCanvas.width > 10, latestCapsuleFrameInCanvas.height > 10 {
-            capsuleRect = swiftUIToCanvasAppKitRect(latestCapsuleFrameInCanvas)
+            capsuleRect = latestCapsuleFrameInCanvas
         } else {
             capsuleRect = nil
         }
@@ -212,13 +409,13 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let promptRect: CGRect?
         if uiState.isExpanded || uiState.isPromptDrawerOpen {
             if latestPromptTriggerFrameInCanvas.width > 10, latestPromptTriggerFrameInCanvas.height > 10 {
-                promptRect = swiftUIToCanvasAppKitRect(latestPromptTriggerFrameInCanvas)
+                promptRect = latestPromptTriggerFrameInCanvas
             } else if let cap = capsuleRect {
                 // Exact VStack(spacing: 7) frame-1 layout prediction so flicking upward on frame 1 never collapses!
                 let estW: CGFloat = store.fixedPrompts.isEmpty ? 76 : 92
                 let estH: CGFloat = 26
                 let estX = store.expandDirection == .left ? (cap.maxX - estW) : cap.minX
-                let estY = min(canvasSize.height - estH, cap.maxY + 7)
+                let estY = min(panelSize.height - estH, cap.maxY + 7)
                 promptRect = CGRect(x: estX, y: estY, width: estW, height: estH)
             } else {
                 promptRect = nil
@@ -231,6 +428,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func rebuildActiveHitRects() {
+        let panelSize = barPanel?.frame.size ?? uiState.activeCanvasSize
         let regions = activeCanvasUIRects()
         var rects: [CGRect] = []
         rects.reserveCapacity(3)
@@ -239,8 +437,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         func clampToCanvas(_ r: CGRect) -> CGRect {
             let minX = max(0, r.minX)
             let minY = max(0, r.minY)
-            let maxX = min(canvasSize.width, r.maxX)
-            let maxY = min(canvasSize.height, r.maxY)
+            let maxX = min(panelSize.width, r.maxX)
+            let maxY = min(panelSize.height, r.maxY)
             return CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
         }
 
@@ -255,7 +453,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             rects.append(clampToCanvas(bridge))
         }
 
-        hostingView.activeHitRects = rects
+        hostingView?.activeHitRects = rects
         syncVoiceShieldGeometry()
     }
 
@@ -266,13 +464,13 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? 900
         let origin = barPanel.frame.origin
         let capScreen = latestCapsuleFrameInCanvas.width > 10
-            ? swiftUIToCanvasAppKitRect(latestCapsuleFrameInCanvas).offsetBy(dx: origin.x, dy: origin.y)
+            ? latestCapsuleFrameInCanvas.offsetBy(dx: origin.x, dy: origin.y)
             : .zero
         let sendScreen = latestVoiceControlsInCanvas.sendRect.width > 4
-            ? swiftUIToCanvasAppKitRect(latestVoiceControlsInCanvas.sendRect).offsetBy(dx: origin.x, dy: origin.y)
+            ? latestVoiceControlsInCanvas.sendRect.offsetBy(dx: origin.x, dy: origin.y)
             : capScreen
         let cancelScreen = latestVoiceControlsInCanvas.cancelRect.width > 4
-            ? swiftUIToCanvasAppKitRect(latestVoiceControlsInCanvas.cancelRect).offsetBy(dx: origin.x, dy: origin.y)
+            ? latestVoiceControlsInCanvas.cancelRect.offsetBy(dx: origin.x, dy: origin.y)
             : .zero
 
         KeyInjector.updateVoiceInputShieldGeometry(
@@ -289,11 +487,16 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         uiState.onExpandedStateChanged = { [weak self] expanded in
             guard let self else { return }
             self.lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
-            self.rebuildActiveHitRects()
             if expanded {
+                self.expandBarPanelCanvasIfNeeded()
+                self.rebuildActiveHitRects()
                 self.startMouseIntentMonitoring()
             } else {
                 self.stopMouseIntentMonitoring()
+                self.rebuildActiveHitRects()
+                if !self.uiState.isPromptDrawerOpen {
+                    self.scheduleBarPanelCollapseShrink()
+                }
             }
         }
 
@@ -405,7 +608,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 lastKnownExpandedCapsuleWidth = 0
             }
             let fallbackExpandedWidth = min(
-                canvasSize.width - 24,
+                expandedCanvasSize.width - 12,
                 max(
                     capScreen.width + 140,
                     CGFloat(store.restingSlots.count) * 44
@@ -544,6 +747,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             if self.isUserHidden {
                 self.barPanel.orderOut(nil)
+                self.tooltipPanel?.orderOut(nil)
                 self.closePicker()
                 self.closePromptDrawer()
                 return
@@ -552,9 +756,11 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if !self.barPanel.isVisible {
                     self.barPanel.orderFrontRegardless()
                 }
+                self.syncTooltipOverlayVisibilityAndPosition()
             } else {
                 self.uiState.collapseImmediatelyIfUnlocked()
                 self.barPanel.orderOut(nil)
+                self.tooltipPanel?.orderOut(nil)
                 self.closePicker()
                 self.closePromptDrawer()
             }
@@ -571,38 +777,41 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Per-App Window Positioning
 
-    private func defaultScreenPosition() -> CGRect {
+    private func defaultScreenPosition(for size: CGSize? = nil) -> CGRect {
+        let panelSize = size ?? barPanel?.frame.size ?? targetCollapsedPanelSize()
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let x: CGFloat
         if store.expandDirection == .left {
-            x = screen.maxX - canvasSize.width - 24
+            x = screen.maxX - panelSize.width - 24
         } else {
             x = screen.minX + 276
         }
         let y = screen.minY + 158
-        return CGRect(x: x, y: y, width: canvasSize.width, height: canvasSize.height)
+        return CGRect(x: x, y: y, width: panelSize.width, height: panelSize.height)
     }
 
     private func repositionBar(for anchorFrame: CGRect?, bundleId: String) {
-        guard let anchor = anchorFrame else { return }
+        guard let anchor = anchorFrame, let barPanel else { return }
         let offset = store.badgeOffset(for: bundleId)
+        let panelSize = barPanel.frame.size
 
         let rawX: CGFloat
         if store.expandDirection == .left {
-            rawX = anchor.maxX + offset.x - canvasSize.width
+            rawX = anchor.maxX + offset.x - panelSize.width
         } else {
             rawX = anchor.minX + offset.x
         }
         let rawY = anchor.minY + offset.y
 
         let clamped = clampVisibleBadgeToScreen(
-            CGRect(x: rawX, y: rawY, width: canvasSize.width, height: canvasSize.height),
+            CGRect(x: rawX, y: rawY, width: panelSize.width, height: panelSize.height),
             anchor: anchor
         )
 
         isProgrammaticMove = true
         barPanel.setFrame(clamped, display: true)
         isProgrammaticMove = false
+        syncTooltipOverlayVisibilityAndPosition()
     }
 
     private func clampVisibleBadgeToScreen(_ panelRect: CGRect, anchor: CGRect) -> CGRect {
@@ -611,10 +820,11 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         var r = panelRect
-        let badgeVisualWidth: CGFloat = 155
+        let w = panelRect.width
+        let badgeVisualWidth: CGFloat = min(w, 155)
         if store.expandDirection == .left {
-            let minX = screen.minX - (canvasSize.width - badgeVisualWidth)
-            let maxX = screen.maxX - canvasSize.width + 6
+            let minX = screen.minX - (w - badgeVisualWidth)
+            let maxX = screen.maxX - w + 6
             r.origin.x = max(minX, min(r.origin.x, maxX))
         } else {
             let minX = screen.minX - 6
@@ -627,6 +837,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleBarDidMove(_ notification: Notification) {
         syncVoiceShieldGeometry()
+        syncTooltipOverlayVisibilityAndPosition()
         guard !isProgrammaticMove else { return }
         saveCurrentWindowOffsetAfterDrag()
     }
@@ -658,12 +869,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         KeyInjector.floatingCapsuleScreenRect = { [weak self] in
             guard let self, self.latestCapsuleFrameInCanvas.width > 10 else { return nil }
-            let appKitLocalY = self.canvasSize.height - self.latestCapsuleFrameInCanvas.maxY
-            return CGRect(
-                x: self.barPanel.frame.minX + self.latestCapsuleFrameInCanvas.minX,
-                y: self.barPanel.frame.minY + appKitLocalY,
-                width: self.latestCapsuleFrameInCanvas.width,
-                height: self.latestCapsuleFrameInCanvas.height
+            return self.latestCapsuleFrameInCanvas.offsetBy(
+                dx: self.barPanel.frame.minX,
+                dy: self.barPanel.frame.minY
             )
         }
         KeyInjector.configureVoiceInputShieldCallbacks(
@@ -1030,6 +1238,7 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
 
+        expandBarPanelCanvasIfNeeded()
         uiState.isPromptDrawerOpen = true
         promptDrawerPanel = panel
         panel.makeKeyAndOrderFront(nil)
@@ -1045,6 +1254,9 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         outsideSinceTime = nil
         lastSampledPos = CGPoint(x: CGFloat.nan, y: CGFloat.nan)
         rebuildActiveHitRects()
+        if !uiState.isExpanded {
+            scheduleBarPanelCollapseShrink(after: 0.12)
+        }
     }
 
     // MARK: - Searchable Command Picker
@@ -1064,8 +1276,8 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ?? NSScreen.main?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        let capsuleScreenMaxX = barFrame.minX + (latestCapsuleFrameInCanvas.width > 0 ? latestCapsuleFrameInCanvas.maxX : canvasSize.width - 12)
-        let capsuleScreenMinX = barFrame.minX + (latestCapsuleFrameInCanvas.width > 0 ? latestCapsuleFrameInCanvas.minX : 12)
+        let capsuleScreenMaxX = barFrame.minX + (latestCapsuleFrameInCanvas.width > 0 ? latestCapsuleFrameInCanvas.maxX : barFrame.width - 6)
+        let capsuleScreenMinX = barFrame.minX + (latestCapsuleFrameInCanvas.width > 0 ? latestCapsuleFrameInCanvas.minX : 6)
 
         var x = store.expandDirection == .left ? (capsuleScreenMaxX - pickerWidth) : capsuleScreenMinX
         x = max(screen.minX + 12, min(x, screen.maxX - pickerWidth - 12))
@@ -1401,10 +1613,12 @@ final class AgentBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isUserHidden.toggle()
         if isUserHidden {
             barPanel.orderOut(nil)
+            tooltipPanel?.orderOut(nil)
             closePicker()
             closePromptDrawer()
         } else {
             barPanel.orderFrontRegardless()
+            syncTooltipOverlayVisibilityAndPosition()
         }
     }
 
